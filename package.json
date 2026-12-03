@@ -1,6 +1,6 @@
 {
   "name": "dsh-ebook",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "description": "给人和 AI 读的电子书库：多源搜书下载、扫描件 OCR、逐章翻译、封面与简介自动补齐、推送微信读书",
   "main": "index.js",
@@ -45,11 +45,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/KaixmWang/dsh-ebook.git"
+    "url": "git+https://github.com/KaximWang/dsh-ebook.git"
   },
-  "homepage": "https://github.com/KaixmWang/dsh-ebook#readme",
+  "homepage": "https://github.com/KaximWang/dsh-ebook#readme",
   "bugs": {
-    "url": "https://github.com/KaixmWang/dsh-ebook/issues"
+    "url": "https://github.com/KaximWang/dsh-ebook/issues"
   },
   "engines": {
     "node": ">=20"
@@ -65,6 +65,6 @@
     "opds",
     "library"
   ],
-  "author": "KaixmWang",
+  "author": "KaximWang",
   "license": "MIT"
 }

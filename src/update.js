@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { getText } from './http.js'
 
 /** 仓库地址（Releases 页面对用户最有用）。 */
-export const REPO = 'KaixmWang/dsh-ebook'
+export const REPO = 'KaximWang/dsh-ebook'
 
 /** GitHub 最新 release 接口。 */
 const LATEST_API = `https://api.github.com/repos/${REPO}/releases/latest`

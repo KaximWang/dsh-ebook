@@ -20,7 +20,7 @@ DSH（DeepSeek Harness）插件。EPUB / PDF 解析后产出 Markdown 分章给�
 扫描件可以走视觉模型，也可以**下载 0.8B 的 Xiaomi-OCR-0 在本地离线识别**。
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.7.0-blue)](https://github.com/KaixmWang/dsh-ebook/releases)
+[![Version](https://img.shields.io/badge/version-0.8.0-blue)](https://github.com/KaximWang/dsh-ebook/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#已知限制)
 
 ## 功能
@@ -43,7 +43,7 @@ DSH（DeepSeek Harness）插件。EPUB / PDF 解析后产出 Markdown 分章给�
 **从 GitHub Release 安装（推荐）** —— 在 profile 目录（`~/.dsh/profiles/<name>`，Windows 下是 `C:\Users\<你>\.dsh\profiles\desktop`）里：
 
 ```bash
-pnpm add https://github.com/KaixmWang/dsh-ebook/releases/download/v0.7.0/dsh-ebook-0.7.0.tgz
+pnpm add https://github.com/KaximWang/dsh-ebook/releases/download/v0.8.0/dsh-ebook-0.8.0.tgz
 ```
 
 再把 `dsh-ebook` 加进同目录 `package.json` 的 `dsh.profile.bundles`：
@@ -55,7 +55,7 @@ pnpm add https://github.com/KaixmWang/dsh-ebook/releases/download/v0.7.0/dsh-ebo
 **直接从仓库安装**（会拉整个仓库，适合追最新提交）：
 
 ```bash
-pnpm add github:KaixmWang/dsh-ebook
+pnpm add github:KaximWang/dsh-ebook
 ```
 
 **发布到 npm 之后**：`pnpm add dsh-ebook`。
@@ -323,15 +323,16 @@ pnpm install
 
 | 版本 | 变化 |
 | --- | --- |
+| 0.8.0 | 微信读书多账号（扫码合并 / 手填 / 设为当前 / 验证 / 删除，推送时选账号）；补齐阅读器（OPDS）界面（开关、端口、局域网、二维码）；「检查更新」改为只在点按钮时联网；项目迁到 `KaximWang/dsh-ebook` |
 | 0.7.0 | 新增「检查更新」；修复本地 OCR 冷启动并发回退、localhost 被代理、spawn 异常、下载中删除竞态；本地块不再依赖模型列表；支持 PATH 里的 llama-server；清理死代码与仓库杂物 |
 | 0.6.0 | 接入本地 OCR（Xiaomi-OCR-0）：设置里开关 + 下载/删除模型、纯文本/整页 Markdown 两种模式、失败自动回退                                      |
-| 0.5.3 | 译本与 PDF 成品内嵌封面；新增「阅读模型」与 `ebook_ask`；LICENSE 版权人改为 KaixmWang                                            |
+| 0.5.3 | 译本与 PDF 成品内嵌封面；新增「阅读模型」与 `ebook_ask`；LICENSE 版权人改为 KaximWang                                            |
 | 0.5.2 | 推送微信读书时可选原书 / 译本版本，按版本生成入库文件名                                                                           |
 | 0.5.x | 修复 OCR 与模型选择失效、章节切分、`.cache` 被当成书、OPDS 看不到 EPUB 源、路径穿越、CSRF、凭据回显等一批问题                                   |
 
 ## 许可证
 
-本项目以 **MIT** 许可证发布，见 [LICENSE](LICENSE)。Copyright © 2026 KaixmWang。
+本项目以 **MIT** 许可证发布，见 [LICENSE](LICENSE)。Copyright © 2026 KaximWang。
 
 第三方与模型：
 
