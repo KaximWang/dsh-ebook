@@ -43,6 +43,28 @@ export const PLATFORMS = [
 ]
 
 /**
+ * 规范化微信读书账号数组：补 id、补默认名、丢掉非对象项。
+ * @param {unknown} value 原始数组。
+ * @returns {Array<object>}
+ */
+function normalizeWereadAccounts(value) {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter(item => item && typeof item === 'object')
+    .map((item, index) => ({
+      id: typeof item.id === 'string' && item.id ? item.id : randomUUID(),
+      label: typeof item.label === 'string' && item.label.trim()
+        ? item.label.trim()
+        : `微信读书 ${index + 1}`,
+      vid: String(item.vid ?? ''),
+      refreshToken: String(item.refreshToken ?? ''),
+      deviceId: String(item.deviceId ?? ''),
+      source: typeof item.source === 'string' ? item.source : 'manual',
+      updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+    }))
+}
+
+/**
  * 设置存储。
  */
 export class Settings {
@@ -60,8 +82,9 @@ export class Settings {
       translateViaSubagent: false,
       // 是否在侧栏显示书库图标（关闭后需要重启 DSH 才消失）
       showSidebarIcon: true,
-      // 微信读书推送凭据（墨水屏端接口需要）
-      weread: { vid: '', refreshToken: '', deviceId: '' },
+      // 微信读书推送凭据（墨水屏端接口需要）；支持多账号
+      wereadAccounts: [],
+      wereadActiveId: '',
       // 本地 OCR（Xiaomi-OCR-0）：是否启用，以及识别模式
       localOcr: { enabled: false, mode: 'text' },
       // 阅读器（OPDS）：留空表示跟随插件 Config，设置页改过就以这里为准
@@ -88,11 +111,8 @@ export class Settings {
         },
         translateViaSubagent: parsed.translateViaSubagent === true,
         showSidebarIcon: parsed.showSidebarIcon !== false,
-        weread: {
-          vid: typeof parsed.weread?.vid === 'string' ? parsed.weread.vid : '',
-          refreshToken: typeof parsed.weread?.refreshToken === 'string' ? parsed.weread.refreshToken : '',
-          deviceId: typeof parsed.weread?.deviceId === 'string' ? parsed.weread.deviceId : '',
-        },
+        wereadAccounts: normalizeWereadAccounts(parsed.wereadAccounts),
+        wereadActiveId: typeof parsed.wereadActiveId === 'string' ? parsed.wereadActiveId : '',
         localOcr: {
           enabled: parsed.localOcr?.enabled === true,
           mode: parsed.localOcr?.mode === 'document' ? 'document' : 'text',
@@ -103,7 +123,30 @@ export class Settings {
           autoStart: typeof parsed.opds?.autoStart === 'boolean' ? parsed.opds.autoStart : null,
         },
       }
+      // 老版本只有单份 weread 凭据：迁移成一个账号，避免升级后要重新扫码
+      this.migrateLegacyWeread(parsed.weread)
     } catch { /* 损坏就用默认值 */ }
+  }
+
+  /**
+   * 把旧的单账号凭据迁移成多账号列表（幂等）。
+   * @param {object|undefined} legacy 旧结构 { vid, refreshToken, deviceId }。
+   */
+  migrateLegacyWeread(legacy) {
+    if (!legacy || typeof legacy !== 'object') return
+    const hasLegacy = legacy.refreshToken || legacy.deviceId || legacy.vid
+    if (!hasLegacy || this.wereadAccounts.length > 0) return
+    this.data.wereadAccounts = [{
+      id: randomUUID(),
+      label: '微信读书 1',
+      vid: String(legacy.vid ?? ''),
+      refreshToken: String(legacy.refreshToken ?? ''),
+      deviceId: String(legacy.deviceId ?? ''),
+      source: 'legacy',
+      updatedAt: new Date().toISOString(),
+    }]
+    this.data.wereadActiveId = this.data.wereadAccounts[0].id
+    this.save()
   }
 
   /**
@@ -340,29 +383,158 @@ export class Settings {
     return this.data.showSidebarIcon
   }
 
-  /** @returns {{vid:string, refreshToken:string, deviceId:string}} 微信读书凭据。 */
-  get weread() {
-    return { ...(this.data.weread ?? { vid: '', refreshToken: '', deviceId: '' }) }
+  /** @returns {Array<{id:string, label:string, vid:string, refreshToken:string, deviceId:string, source:string, updatedAt:string}>} 全部微信读书账号（原始凭据）。 */
+  get wereadAccounts() {
+    return Array.isArray(this.data.wereadAccounts) ? this.data.wereadAccounts : []
   }
 
-  /** @returns {boolean} 凭据是否够用。 */
+  /** @returns {string} 当前用于推送的账号 id。 */
+  get wereadActiveId() {
+    const id = String(this.data.wereadActiveId ?? '')
+    if (id && this.wereadAccounts.some(account => account.id === id)) return id
+    return this.wereadAccounts[0]?.id ?? ''
+  }
+
+  /**
+   * 取某个账号的原始凭据。
+   * @param {string} [id] 账号 id，省略取当前账号。
+   * @returns {{vid:string, refreshToken:string, deviceId:string}}
+   */
+  wereadAccount(id) {
+    const target = id ? this.wereadAccounts.find(account => account.id === id) : null
+    const account = target ?? this.wereadAccounts.find(item => item.id === this.wereadActiveId)
+    if (!account) return { vid: '', refreshToken: '', deviceId: '' }
+    return { vid: account.vid, refreshToken: account.refreshToken, deviceId: account.deviceId }
+  }
+
+  /** @returns {{vid:string, refreshToken:string, deviceId:string}} 当前账号凭据（推送 / 补简介用）。 */
+  get weread() {
+    return this.wereadAccount()
+  }
+
+  /** @returns {boolean} 当前账号凭据是否够用。 */
   get wereadReady() {
-    const w = this.data.weread ?? {}
+    const w = this.weread
     return Boolean(w.refreshToken && w.deviceId)
   }
 
   /**
-   * 保存微信读书凭据。
+   * 对外展示的账号列表：抹掉 refreshToken，deviceId 只留尾部。
+   * @returns {Array<object>}
+   */
+  listWereadAccounts() {
+    const activeId = this.wereadActiveId
+    return this.wereadAccounts.map(account => ({
+      id: account.id,
+      label: account.label,
+      vid: account.vid,
+      deviceIdTail: account.deviceId ? account.deviceId.slice(-6) : '',
+      hasToken: Boolean(account.refreshToken),
+      ready: Boolean(account.refreshToken && account.deviceId),
+      source: account.source ?? 'manual',
+      updatedAt: account.updatedAt ?? '',
+      active: account.id === activeId,
+    }))
+  }
+
+  /**
+   * 新增一个微信读书账号。
+   * @param {object} input 账号信息（label / vid / refreshToken / deviceId / source）。
+   * @returns {object} 原始账号记录。
+   */
+  addWereadAccount(input) {
+    const list = this.wereadAccounts
+    const index = list.length + 1
+    const account = {
+      id: randomUUID(),
+      label: String(input?.label ?? '').trim() || `微信读书 ${index}`,
+      vid: String(input?.vid ?? '').trim(),
+      refreshToken: String(input?.refreshToken ?? '').trim(),
+      deviceId: String(input?.deviceId ?? '').trim(),
+      source: String(input?.source ?? 'manual'),
+      updatedAt: new Date().toISOString(),
+    }
+    this.data.wereadAccounts = [...list, account]
+    // 第一个账号自动设为当前
+    if (!this.data.wereadActiveId) this.data.wereadActiveId = account.id
+    this.save()
+    return account
+  }
+
+  /**
+   * 更新账号；只改传进来的字段。
+   * @param {string} id 账号 id。
+   * @param {object} patch 变更（label / vid / refreshToken / deviceId）。
+   * @returns {object|null}
+   */
+  updateWereadAccount(id, patch) {
+    const list = this.wereadAccounts.map(account => {
+      if (account.id !== id) return account
+      const next = { ...account }
+      if (patch?.label !== undefined) next.label = String(patch.label).trim() || account.label
+      if (patch?.vid !== undefined) next.vid = String(patch.vid).trim()
+      if (patch?.refreshToken !== undefined) next.refreshToken = String(patch.refreshToken).trim()
+      if (patch?.deviceId !== undefined) next.deviceId = String(patch.deviceId).trim()
+      if (patch?.source !== undefined) next.source = String(patch.source)
+      next.updatedAt = new Date().toISOString()
+      return next
+    })
+    const found = list.find(account => account.id === id)
+    if (!found) return null
+    this.data.wereadAccounts = list
+    this.save()
+    return found
+  }
+
+  /**
+   * 删除账号；删的正好是当前账号时自动切到第一个。
+   * @param {string} id 账号 id。
+   * @returns {boolean} 是否删掉了。
+   */
+  removeWereadAccount(id) {
+    const list = this.wereadAccounts
+    const next = list.filter(account => account.id !== id)
+    if (next.length === list.length) return false
+    this.data.wereadAccounts = next
+    if (this.data.wereadActiveId === id) this.data.wereadActiveId = next[0]?.id ?? ''
+    this.save()
+    return true
+  }
+
+  /**
+   * 切换当前推送账号。
+   * @param {string} id 账号 id。
+   * @returns {boolean} 是否切换成功。
+   */
+  setWereadActive(id) {
+    if (!this.wereadAccounts.some(account => account.id === id)) return false
+    this.data.wereadActiveId = id
+    this.save()
+    return true
+  }
+
+  /**
+   * 兼容旧接口：写入当前账号；没有账号就建一个。
    * @param {object} value 凭据。
    * @returns {{vid:string, refreshToken:string, deviceId:string}}
    */
   setWeread(value) {
-    this.data.weread = {
-      vid: String(value?.vid ?? '').trim(),
-      refreshToken: String(value?.refreshToken ?? '').trim(),
-      deviceId: String(value?.deviceId ?? '').trim(),
+    const activeId = this.wereadActiveId
+    if (!activeId) {
+      this.addWereadAccount({ ...value, source: 'manual' })
+    } else {
+      this.updateWereadAccount(activeId, value)
     }
-    this.save()
+    return this.weread
+  }
+
+  /**
+   * 兼容旧接口：清空当前账号的凭据（保留账号），没有账号时什么也不做。
+   * @returns {{vid:string, refreshToken:string, deviceId:string}}
+   */
+  clearWeread() {
+    const activeId = this.wereadActiveId
+    if (activeId) this.updateWereadAccount(activeId, { vid: '', refreshToken: '', deviceId: '' })
     return this.weread
   }
 }

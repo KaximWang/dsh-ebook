@@ -15,7 +15,7 @@ import { probeSources } from './sources/probe.js'
 import { fetchProfile as fetchZlibProfile } from './sources/zlib.js'
 import { findCovers, downloadCover } from './cover-web.js'
 import { lookupBookInfo } from './bookinfo.js'
-import { pushToWeread } from './push/weread.js'
+import { pushToWeread, mintAccessToken } from './push/weread.js'
 import { requestQr, pollOnce, exchange } from './weread-qrlogin.js'
 
 const PREFIX = '/dsh-ebook/api'
@@ -176,11 +176,25 @@ async function runQrSession(session, settings, log) {
         session.status = 'exchanging'
         session.message = '已确认，正在换取令牌…'
         const auth = await exchange({ wxCode: result.wxCode, signal: AbortSignal.timeout(30_000) })
-        settings.setWeread({
-          vid: auth.vid,
-          refreshToken: auth.refreshToken,
-          deviceId: auth.deviceId,
-        })
+        // 多账号：同一个 vid 已经存在就更新，否则新增并设为当前
+        const existing = settings.wereadAccounts.find(account => account.vid === auth.vid)
+        if (existing) {
+          settings.updateWereadAccount(existing.id, {
+            refreshToken: auth.refreshToken,
+            deviceId: auth.deviceId,
+            source: 'qr',
+          })
+          settings.setWereadActive(existing.id)
+        } else {
+          const created = settings.addWereadAccount({
+            label: `微信读书 ${settings.wereadAccounts.length + 1}`,
+            vid: auth.vid,
+            refreshToken: auth.refreshToken,
+            deviceId: auth.deviceId,
+            source: 'qr',
+          })
+          settings.setWereadActive(created.id)
+        }
         session.status = 'done'
         session.message = `登录成功（vid ${auth.vid}）`
         log(`微信读书扫码登录成功，vid=${auth.vid}`)
@@ -561,12 +575,15 @@ export function registerSettingsApi(ctx, deps) {
           translateViaSubagent: settings.translateViaSubagent,
           showSidebarIcon: settings.showSidebarIcon,
           wereadReady: settings.wereadReady,
-          // 不回传 refreshToken 本身，只告诉前端有没有存过
-          weread: {
-            vid: settings.weread.vid,
-            deviceId: settings.weread.deviceId,
-            hasToken: Boolean(settings.weread.refreshToken),
-          },
+          // 多账号：列表里 deviceId 只留尾部，refreshToken 从不下发
+          wereadAccounts: settings.listWereadAccounts(),
+          wereadActiveId: settings.wereadActiveId,
+          weread: (() => {
+            const active = settings.listWereadAccounts().find(item => item.active)
+            return active
+              ? { vid: active.vid, deviceId: active.deviceIdTail, hasToken: active.hasToken }
+              : { vid: '', deviceId: '', hasToken: false }
+          })(),
           // 取书与登录都会走这套网络设置，显示出来便于判断「是不是代理没生效」
           network: {
             proxy: currentProxy(),
@@ -732,32 +749,137 @@ export function registerSettingsApi(ctx, deps) {
         return
       }
 
-      // 删除微信读书凭据
-      if (path === '/weread/clear' && method === 'POST') {
-        settings.setWeread({ vid: '', refreshToken: '', deviceId: '' })
-        // 同时清掉本地登录态缓存（含 weread-omni 导入过的痕迹）
-        for (const [key, session] of qrSessions) {
-          session.cancelled = true
-          qrSessions.delete(key)
-        }
-        log('微信读书凭据已删除')
+      // ===== 微信读书账号（多账号） =====
+
+      // 账号列表
+      if (path === '/weread/accounts' && method === 'GET') {
         sendJson(res, 200, {
-          ok: true,
-          weread: { vid: '', deviceId: '', hasToken: false },
-          ready: false,
-          message: '凭据已删除，推送前需要重新扫码登录',
+          accounts: settings.listWereadAccounts(),
+          activeId: settings.wereadActiveId,
         })
         return
       }
 
-      // 微信读书凭据
+      // 新增账号
+      if (path === '/weread/accounts' && method === 'POST') {
+        const body = await readJson(req)
+        const refreshToken = String(body.refreshToken ?? '').trim()
+        const deviceId = String(body.deviceId ?? '').trim()
+        if (!refreshToken || !deviceId) {
+          sendJson(res, 400, { error: '需要 refreshToken 与 deviceId' })
+          return
+        }
+        const account = settings.addWereadAccount({
+          label: body.label,
+          vid: body.vid,
+          refreshToken,
+          deviceId,
+          source: 'manual',
+        })
+        log(`已添加微信读书账号：${account.label}`)
+        sendJson(res, 201, {
+          ok: true,
+          accounts: settings.listWereadAccounts(),
+          activeId: settings.wereadActiveId,
+          message: `已添加账号「${account.label}」`,
+        })
+        return
+      }
+
+      // 单个账号：改资料 / 设为当前 / 删除
+      const wereadAccountMatch = /^\/weread\/accounts\/([^/]+)$/.exec(path)
+      if (wereadAccountMatch) {
+        const id = decodeURIComponent(wereadAccountMatch[1])
+        if (method === 'PATCH') {
+          const body = await readJson(req)
+          const patch = {}
+          for (const field of ['label', 'vid', 'refreshToken', 'deviceId']) {
+            if (body[field] !== undefined) patch[field] = String(body[field])
+          }
+          const updated = settings.updateWereadAccount(id, patch)
+          if (!updated) {
+            sendJson(res, 404, { error: '没有这个账号' })
+            return
+          }
+          if (body.active === true) settings.setWereadActive(id)
+          sendJson(res, 200, {
+            ok: true,
+            accounts: settings.listWereadAccounts(),
+            activeId: settings.wereadActiveId,
+            message: '账号已更新',
+          })
+          return
+        }
+        if (method === 'DELETE') {
+          if (!settings.removeWereadAccount(id)) {
+            sendJson(res, 404, { error: '没有这个账号' })
+            return
+          }
+          log('已删除一个微信读书账号')
+          sendJson(res, 200, {
+            ok: true,
+            accounts: settings.listWereadAccounts(),
+            activeId: settings.wereadActiveId,
+            message: '账号已删除',
+          })
+          return
+        }
+      }
+
+      // 验证某个账号：换一次 accessToken，确认凭据还能用
+      const wereadCheckMatch = /^\/weread\/accounts\/([^/]+)\/check$/.exec(path)
+      if (wereadCheckMatch && method === 'POST') {
+        const id = decodeURIComponent(wereadCheckMatch[1])
+        const account = settings.wereadAccounts.find(item => item.id === id)
+        if (!account) {
+          sendJson(res, 404, { error: '没有这个账号' })
+          return
+        }
+        if (!account.refreshToken || !account.deviceId) {
+          sendJson(res, 400, { error: '这个账号的凭据不完整（需要 refreshToken 与 deviceId）' })
+          return
+        }
+        try {
+          const auth = await mintAccessToken(account, { signal: AbortSignal.timeout(20_000) })
+          settings.updateWereadAccount(id, {})
+          sendJson(res, 200, {
+            ok: true,
+            message: `凭据有效${auth.vid ? `（vid ${auth.vid}）` : ''}`,
+            accounts: settings.listWereadAccounts(),
+          })
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: `验证失败：${error.message}` })
+        }
+        return
+      }
+
+      // 兼容旧接口：清空当前账号的凭据（账号本身保留）
+      if (path === '/weread/clear' && method === 'POST') {
+        settings.clearWeread()
+        for (const [key, session] of qrSessions) {
+          session.cancelled = true
+          qrSessions.delete(key)
+        }
+        log('微信读书当前账号的凭据已清空')
+        sendJson(res, 200, {
+          ok: true,
+          accounts: settings.listWereadAccounts(),
+          activeId: settings.wereadActiveId,
+          ready: settings.wereadReady,
+          message: '当前账号的凭据已清空',
+        })
+        return
+      }
+
+      // 兼容旧接口：写入当前账号（没有账号就新建一个）
       if (path === '/weread' && method === 'POST') {
         const body = await readJson(req)
-        const saved = settings.setWeread(body)
+        settings.setWeread(body)
         sendJson(res, 200, {
           ok: true,
           // 不回传 refreshToken：前端只需要知道存过没有
-          weread: { vid: saved.vid, deviceId: saved.deviceId, hasToken: Boolean(saved.refreshToken) },
+          accounts: settings.listWereadAccounts(),
+          activeId: settings.wereadActiveId,
           ready: settings.wereadReady,
           message: settings.wereadReady ? '微信读书凭据已保存' : '凭据不完整：需要 refreshToken 与 deviceId',
         })
@@ -779,6 +901,9 @@ export function registerSettingsApi(ctx, deps) {
           title: meta.title ?? basename(dir),
           translatedTo: meta.translated ?? '',
           options,
+          // 多账号：界面让用户选推给哪个账号
+          accounts: settings.listWereadAccounts(),
+          activeId: settings.wereadActiveId,
         })
         return
       }
@@ -793,8 +918,24 @@ export function registerSettingsApi(ctx, deps) {
           sendJson(res, 404, { error: '这本书不在书库里' })
           return
         }
-        if (!settings.wereadReady) {
-          sendJson(res, 400, { error: '先在下方的微信读书里填好 refreshToken 与 deviceId' })
+        // 指定账号就推给它，否则用当前账号
+        const accountId = String(body.accountId ?? '')
+        const account = accountId
+          ? settings.wereadAccounts.find(item => item.id === accountId)
+          : null
+        if (accountId && !account) {
+          sendJson(res, 404, { error: '没有这个微信读书账号' })
+          return
+        }
+        const credentials = account
+          ? { vid: account.vid, refreshToken: account.refreshToken, deviceId: account.deviceId }
+          : settings.weread
+        if (!credentials.refreshToken || !credentials.deviceId) {
+          sendJson(res, 400, {
+            error: account
+              ? `账号「${account.label}」的凭据不完整（需要 refreshToken 与 deviceId）`
+              : '先在设置里添加微信读书账号，或扫码登录',
+          })
           return
         }
         const meta = library.readMeta(dir)
@@ -824,11 +965,11 @@ export function registerSettingsApi(ctx, deps) {
           return
         }
         const uploadName = pushUploadName(chosen, meta.title || dirName)
-        task.push(`准备推送 ${chosen.label}：${uploadName}`)
+        task.push(`准备推送 ${chosen.label}：${uploadName}${account ? `（账号 ${account.label}）` : ''}`)
         pushToWeread({
           bytes: readFileSync(join(dir, chosen.file)),
           filename: uploadName,
-          credentials: settings.weread,
+          credentials,
           signal: AbortSignal.timeout(10 * 60_000),
         })
           .then(result => finishTask(task.id, { status: 'done', result }))

@@ -298,12 +298,13 @@ window.__ModuleLoader__.load({
        * 推送指定版本到微信读书。
        * @param {string} dir 书目录名。
        * @param {string} file 版本文件（原书或译本）。
+       * @param {string} [accountId] 用哪个账号推，省略用当前账号。
        */
-      const startPush = (dir, file) => act('weread', async () => {
+      const startPush = (dir, file, accountId = '') => act('weread', async () => {
         try {
           const result = await callApi('/book/push-weread', {
             method: 'POST',
-            body: JSON.stringify({ dir, file }),
+            body: JSON.stringify({ dir, file, accountId }),
           })
           setPushOptions(null)
           watchTask()
@@ -319,8 +320,8 @@ window.__ModuleLoader__.load({
       })
 
       /**
-       * 点「推送到微信读书」：先问后端有哪几个版本可推。
-       * 只有一个就直接推；有译本、有多种版本时先让用户选。
+       * 点「推送到微信读书」：先问后端有哪几个版本可推、有哪些账号可用。
+       * 只有一个版本且只有一个账号就直接推；否则让用户选账号 / 版本。
        */
       const openPush = async () => {
         if (!current) return
@@ -330,16 +331,18 @@ window.__ModuleLoader__.load({
         try {
           const result = await callApi(`/book/push-options?dir=${encodeURIComponent(current.dir)}`)
           const options = result.options ?? []
+          const accounts = result.accounts ?? []
+          const accountId = result.activeId ?? ''
           if (options.length === 0) {
             setError('这本书没有可推送的 EPUB/PDF 文件')
             return
           }
-          if (options.length === 1) {
-            await startPush(current.dir, options[0].file)
+          if (options.length === 1 && accounts.length <= 1) {
+            await startPush(current.dir, options[0].file, accountId)
             return
           }
-          // 多个版本：展开选择面板，等用户点一个
-          setPushOptions({ dir: current.dir, options })
+          // 多版本或多账号：展开面板让用户选
+          setPushOptions({ dir: current.dir, options, accounts, accountId })
         } catch (e) {
           setError(e.message)
         } finally {
@@ -586,11 +589,30 @@ window.__ModuleLoader__.load({
                         onClick: () => setPushOptions(null),
                       }, '取消'),
                     ),
+
+                    // 多账号时先选推给谁
+                    (pushOptions.accounts?.length ?? 0) > 1
+                      ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                        h('span', { style: { fontSize: 11.5, color: C.dim } }, '推送到账号'),
+                        h('select', {
+                          style: { ...inputStyle, flex: 1 },
+                          value: pushOptions.accountId ?? '',
+                          disabled: Boolean(busy),
+                          onChange: e => setPushOptions(prev => ({ ...prev, accountId: e.target.value })),
+                        },
+                          pushOptions.accounts.map(account => h('option', {
+                            key: account.id,
+                            value: account.id,
+                          }, `${account.label}${account.vid ? ` · vid ${account.vid}` : ''}${account.ready ? '' : '（凭据不完整）'}`)),
+                        ),
+                      )
+                      : null,
+
                     pushOptions.options.map(option => h('button', {
                       key: option.file,
                       type: 'button',
                       disabled: Boolean(busy),
-                      onClick: () => startPush(pushOptions.dir, option.file),
+                      onClick: () => startPush(pushOptions.dir, option.file, pushOptions.accountId),
                       style: {
                         display: 'flex', alignItems: 'center', gap: 8,
                         padding: '8px 10px', fontFamily: 'inherit', fontSize: 12.5,
@@ -1146,8 +1168,10 @@ window.__ModuleLoader__.load({
       const [opdsLan, setOpdsLan] = useState(false)
       const [opdsAutoStart, setOpdsAutoStart] = useState(true)
       const [opdsBusy, setOpdsBusy] = useState('')
-      const [wereadDraft, setWereadDraft] = useState({ vid: '', refreshToken: '', deviceId: '' })
-      const [confirmClearWeread, setConfirmClearWeread] = useState(false)
+      // 微信读书：多账号，草稿是「添加账号」表单
+      const [wereadDraft, setWereadDraft] = useState({ label: '', vid: '', refreshToken: '', deviceId: '' })
+      const [showWereadForm, setShowWereadForm] = useState(false)
+      const [confirmRemoveWeread, setConfirmRemoveWeread] = useState('')
 
       const refresh = useCallback(async () => {
         try {
@@ -1361,31 +1385,37 @@ window.__ModuleLoader__.load({
         return result
       })
 
-      /** 保存微信读书凭据。 */
-      const saveWeread = () => run('weread', async () => callApi('/weread', {
-        method: 'POST',
-        body: JSON.stringify(wereadDraft),
+      /** 添加一个微信读书账号。 */
+      const addWereadAccount = () => run('weread-add', async () => {
+        const result = await callApi('/weread/accounts', {
+          method: 'POST',
+          body: JSON.stringify(wereadDraft),
+        })
+        setWereadDraft({ label: '', vid: '', refreshToken: '', deviceId: '' })
+        setShowWereadForm(false)
+        return result
+      })
+
+      /** 把某个账号设为当前推送账号。 */
+      const activateWeread = id => run(`weread-active-${id}`, async () => callApi(`/weread/accounts/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ active: true }),
       }))
 
-      /** 删除微信读书凭据。 */
-      const clearWeread = () => run('weread-clear', async () => {
-        const result = await callApi('/weread/clear', { method: 'POST', body: '{}' })
-        setWereadDraft({ vid: '', refreshToken: '', deviceId: '' })
-        // run() 结束时统一 refresh，这里不再重复请求
+      /** 验证某个账号的凭据还能不能用。 */
+      const verifyWeread = id => run(`weread-verify-${id}`, async () => {
+        const result = await callApi(`/weread/accounts/${encodeURIComponent(id)}/check`, { method: 'POST', body: '{}' })
+        return { message: result.message, ok: true }
+      })
+
+      /** 删除某个账号。 */
+      const removeWeread = id => run(`weread-remove-${id}`, async () => {
+        const result = await callApi(`/weread/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' })
+        setConfirmRemoveWeread('')
         return result
       })
 
       useEffect(() => { refresh() }, [refresh])
-
-      // 已有凭据填回非敏感字段，refreshToken 留空等用户重填覆盖
-      useEffect(() => {
-        if (!state?.weread) return
-        setWereadDraft(prev => ({
-          vid: prev.vid || (state.weread.vid ?? ''),
-          refreshToken: prev.refreshToken,
-          deviceId: prev.deviceId || (state.weread.deviceId ?? ''),
-        }))
-      }, [state?.weread])
 
       // 账号列表变化时顺带刷一次配额
       useEffect(() => {
@@ -2042,68 +2072,148 @@ window.__ModuleLoader__.load({
 
         h(Section, {
           title: '微信读书',
-          subtitle: '推送走墨水屏端接口。扫码登录最省事，也可以手动填 refreshToken 与 deviceId。',
+          subtitle: '可以放多个账号：扫码添加或手填凭据，推送时选一个用。凭据只存在本机。',
         },
-          // 扫码登录
+          (state.wereadAccounts ?? []).length
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              state.wereadAccounts.map(account => h('div', {
+                key: account.id,
+                style: {
+                  border: `1px solid ${account.active ? C.brand : C.border}`,
+                  borderRadius: 8, padding: '8px 10px', background: C.layer2,
+                  display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                },
+              },
+                h('span', { style: { fontSize: 12.5, fontWeight: account.active ? 600 : 400 } }, account.label),
+                account.active
+                  ? h('span', {
+                    style: {
+                      fontSize: 10.5, padding: '1px 6px', borderRadius: 999,
+                      border: `1px solid ${C.brand}`, color: C.brand,
+                    },
+                  }, '当前')
+                  : null,
+                h('span', { style: { fontSize: 11, color: C.dim } }, account.vid ? `vid ${account.vid}` : '未填 vid'),
+                h('span', { style: { fontSize: 11, color: C.dim } }, account.deviceIdTail ? `设备 …${account.deviceIdTail}` : '无 deviceId'),
+                account.ready
+                  ? h('span', { style: { fontSize: 11, color: C.ok } }, '凭据完整')
+                  : h('span', { style: { fontSize: 11, color: C.warn } }, '凭据不完整'),
+                h('span', { style: { flex: 1 } }),
+
+                account.active
+                  ? null
+                  : h('button', {
+                    type: 'button',
+                    style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                    disabled: Boolean(busy),
+                    onClick: () => activateWeread(account.id),
+                  }, busy === `weread-active-${account.id}` ? '切换中…' : '设为当前'),
+
+                h('button', {
+                  type: 'button',
+                  style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                  disabled: Boolean(busy),
+                  onClick: () => verifyWeread(account.id),
+                }, busy === `weread-verify-${account.id}` ? '验证中…' : '验证'),
+
+                confirmRemoveWeread === account.id
+                  ? h('span', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { style: { fontSize: 11.5, color: C.err } }, '确认删除？'),
+                    h('button', {
+                      type: 'button',
+                      style: { ...button('primary'), padding: '2px 8px', fontSize: 11.5, borderColor: C.err, color: C.err },
+                      disabled: Boolean(busy),
+                      onClick: () => removeWeread(account.id),
+                    }, busy === `weread-remove-${account.id}` ? '删除中…' : '确认'),
+                    h('button', {
+                      type: 'button',
+                      style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                      onClick: () => setConfirmRemoveWeread(''),
+                    }, '取消'),
+                  )
+                  : h('button', {
+                    type: 'button',
+                    style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                    disabled: Boolean(busy),
+                    onClick: () => setConfirmRemoveWeread(account.id),
+                  }, '删除'),
+              )),
+            )
+            : h('div', { style: { fontSize: 12, color: C.dim } },
+              '还没有账号。扫码登录会自动添加，也可以手动填凭据。'),
+
+          // 扫码登录：成功后自动新增/更新账号并设为当前
           h(WereadQrLogin, {
             onDone: () => refresh(),
           }),
 
-          h(Row, { label: 'refreshToken' },
-            h('input', {
-              style: inputStyle,
-              type: 'password',
-              value: wereadDraft.refreshToken,
-              placeholder: '从微信读书 App / 墨水屏端抓包获取',
-              onChange: e => setWereadDraft({ ...wereadDraft, refreshToken: e.target.value }),
-            }),
-          ),
-          h(Row, { label: 'deviceId' },
-            h('input', {
-              style: inputStyle,
-              value: wereadDraft.deviceId,
-              placeholder: '设备标识',
-              onChange: e => setWereadDraft({ ...wereadDraft, deviceId: e.target.value }),
-            }),
-          ),
-          h(Row, { label: 'vid（可选）' },
-            h('input', {
-              style: inputStyle,
-              value: wereadDraft.vid,
-              placeholder: '留空则自动换取',
-              onChange: e => setWereadDraft({ ...wereadDraft, vid: e.target.value }),
-            }),
-          ),
-          h('div', { style: { display: 'flex', gap: 8, marginTop: 2, alignItems: 'center', flexWrap: 'wrap' } },
-            h('button', {
-              style: button('primary'),
-              disabled: busy === 'weread' || !wereadDraft.refreshToken.trim() || !wereadDraft.deviceId.trim(),
-              onClick: saveWeread,
-            }, busy === 'weread' ? '保存中…' : '保存凭据'),
-
-            confirmClearWeread
-              ? h('span', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
-                h('span', { style: { fontSize: 12, color: C.err } }, '确认删除已保存的凭据？'),
+          showWereadForm
+            ? h('div', {
+              style: {
+                display: 'flex', flexDirection: 'column', gap: 8,
+                border: `1px solid ${C.border}`, borderRadius: 8,
+                padding: '10px 12px', background: C.layer2,
+              },
+            },
+              h(Row, { label: '备注名' },
+                h('input', {
+                  style: inputStyle,
+                  value: wereadDraft.label,
+                  placeholder: '可留空，自动叫「微信读书 N」',
+                  onChange: e => setWereadDraft({ ...wereadDraft, label: e.target.value }),
+                }),
+              ),
+              h(Row, { label: 'refreshToken' },
+                h('input', {
+                  style: inputStyle,
+                  type: 'password',
+                  value: wereadDraft.refreshToken,
+                  placeholder: '从微信读书 App / 墨水屏端抓包获取',
+                  onChange: e => setWereadDraft({ ...wereadDraft, refreshToken: e.target.value }),
+                }),
+              ),
+              h(Row, { label: 'deviceId' },
+                h('input', {
+                  style: inputStyle,
+                  value: wereadDraft.deviceId,
+                  placeholder: '设备标识',
+                  onChange: e => setWereadDraft({ ...wereadDraft, deviceId: e.target.value }),
+                }),
+              ),
+              h(Row, { label: 'vid（可选）' },
+                h('input', {
+                  style: inputStyle,
+                  value: wereadDraft.vid,
+                  placeholder: '留空则自动换取',
+                  onChange: e => setWereadDraft({ ...wereadDraft, vid: e.target.value }),
+                }),
+              ),
+              h('div', { style: { display: 'flex', gap: 8 } },
                 h('button', {
-                  style: { ...button('primary'), borderColor: C.err, color: C.err },
-                  disabled: busy === 'weread-clear',
-                  onClick: async () => {
-                    await clearWeread()
-                    setConfirmClearWeread(false)
-                  },
-                }, busy === 'weread-clear' ? '删除中…' : '确认删除'),
-                h('button', { style: button(), onClick: () => setConfirmClearWeread(false) }, '取消'),
-              )
-              : h('button', {
+                  style: button('primary'),
+                  disabled: busy === 'weread-add' || !wereadDraft.refreshToken.trim() || !wereadDraft.deviceId.trim(),
+                  onClick: addWereadAccount,
+                }, busy === 'weread-add' ? '保存中…' : '保存账号'),
+                h('button', {
+                  style: button(),
+                  onClick: () => { setShowWereadForm(false); setWereadDraft({ label: '', vid: '', refreshToken: '', deviceId: '' }) },
+                }, '取消'),
+              ),
+            )
+            : h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+              h('button', {
                 style: button(),
-                disabled: Boolean(busy) || !state?.wereadReady,
-                onClick: () => setConfirmClearWeread(true),
-              }, '删除凭据'),
+                disabled: Boolean(busy),
+                onClick: () => setShowWereadForm(true),
+              }, '+ 添加账号'),
+              state.wereadReady
+                ? h('span', { style: { fontSize: 11.5, color: C.ok } }, '当前账号可用，书库详情里推送时会让你选账号与版本')
+                : h('span', { style: { fontSize: 11.5, color: C.dim } }, '还没有可用的当前账号，推送前先扫码或添加'),
+            ),
 
-            state.wereadReady
-              ? h('span', { style: { fontSize: 11.5, color: C.ok } }, '已配置，可在书库详情里推送')
-              : h('span', { style: { fontSize: 11.5, color: C.dim } }, '未配置，推送按钮会提示补全'),
-          ),
+          h('div', { style: { fontSize: 11, color: C.dim, lineHeight: 1.7 } },
+            '同一个 vid 重复扫码只会更新原账号，不会越加越多。账号只存本机 settings.json，'
+            + '接口不回传 refreshToken。'),
         ),
 
         h(Section, {
