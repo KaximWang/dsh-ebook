@@ -13,6 +13,7 @@ import { configureNetwork } from './src/http.js'
 import { ingest, translateBook } from './src/pipeline.js'
 import { LocalOcr } from './src/local/index.js'
 import { ReleaseChecker } from './src/update.js'
+import { EbookToolGate, createEbookCommand } from './src/tool-gate.js'
 
 export const name = 'dsh-ebook'
 export const inject = ['tools', 'llm', 'subagents']
@@ -152,9 +153,13 @@ export function apply(ctx, config) {
   // 检查更新：只查 GitHub Releases 并提示，不自动安装
   const updateChecker = new ReleaseChecker({ log })
   const tools = createTools({ getConfig, getLibrary, ai, subagents: ctx.subagents, log, localOcr, opdsServer })
+  // 6 个 ebook_* 工具默认对每个 agent 隐藏，输入 /ebook 才放行：不用时不占 schema token
+  const toolGate = new EbookToolGate({ names: tools.map(definition => definition.name), log })
 
   ctx.effect(() => {
     const disposers = tools.map(definition => ctx.tools.register(definition))
+    // 执行期兜底：残留的工具声明、agent 自己注册的同名工具也拦住
+    const disposeGuard = ctx.tools.guard(exec => toolGate.guard(exec))
     let disposed = false
 
     // 按 autoStart 决定是否随插件加载就起；失败只记状态，不阻塞插件
@@ -165,10 +170,38 @@ export function apply(ctx, config) {
       for (const dispose of disposers) {
         try { dispose() } catch { /* 注册器已卸载 */ }
       }
+      try { disposeGuard() } catch { /* 已经撤销 */ }
+      // agent.ctx 上的限制不会随插件卸载自动撤销，必须自己收
+      toolGate.disposeAll()
       // 本地 OCR 的 llama-server 是自己起的子进程，卸载时要收掉
       localOcr.dispose().catch(() => {})
       opdsServer.dispose().catch(() => {})
     }
+  })
+
+  // 工具门控：每个 agent 创建时默认隐藏 ebook_* 工具；已有 agent 也补上掩码
+  ctx.inject(['agents'], scoped => {
+    scoped.effect(() => {
+      const offCreated = scoped.on('agent/created', payload => {
+        toolGate.attach(payload.agent)
+        return undefined
+      }, { global: true })
+      const offDisposed = scoped.on('agent/disposed', payload => toolGate.detach(payload.agent), { global: true })
+      for (const agent of scoped.agents.list()) toolGate.attach(agent)
+      return () => {
+        try { offCreated() } catch { /* 监听器已卸载 */ }
+        try { offDisposed() } catch { /* 监听器已卸载 */ }
+        toolGate.disposeAll()
+      }
+    }, 'dsh-ebook: tool gate')
+  })
+
+  // 用户命令 /ebook：on / off / status，直接对收到的 agent 生效
+  ctx.inject(['commands'], scoped => {
+    scoped.effect(
+      () => scoped.commands.register(createEbookCommand({ gate: toolGate, toolNames: tools.map(definition => definition.name) })),
+      'dsh-ebook: /ebook command',
+    )
   })
 
   // 设置面板接口依赖 webServer。它不是本插件的必需服务——纯 CLI 宿主没有它，

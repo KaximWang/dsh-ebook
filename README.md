@@ -83,6 +83,19 @@ pnpm add github:KaximWang/dsh-ebook
 | `ebook_read`      | 按章把原文读给模型，带字数预算与 `nextStart`（原文会进主对话，费 token）            |
 | `ebook_library`   | 书架状态：章节数、字数、是否已 OCR / 已翻译、`sourcePath`、OPDS 地址           |
 
+**这 6 个工具默认隐藏**：插件加载后不会把它们塞进每一轮请求，不使用就不花 schema token。
+要用时在输入框里发一条命令（不会发给模型）：
+
+```
+/ebook          开启电子书工具（当前会话）
+/ebook off      关闭，后续消息重新省掉这部分 token
+/ebook status   查看当前是否已开启
+```
+
+开启后从**下一条消息**起模型才能看到并调用这些工具；书库面板、设置页、OPDS 不受开关影响。
+状态只保存在本进程、按会话生效：DSH 重启或插件重载后恢复默认隐藏，需要再次输入 `/ebook`。
+关闭状态下模型既看不到这些工具，也无法调用它们（执行期还有一层守卫兜底）。
+
 OPDS 不占工具位：`opds.autoStart: true` 时插件加载即启动，阅读器加地址就能拉书。
 
 ## 典型流程
@@ -292,7 +305,11 @@ Kindle 推送没有实现：生成 `book.epub` 后用邮箱发到你的 `@kindle
 ## 本地接口与安全
 
 - 设置与书库接口挂在 `/dsh-ebook/api`，**只接受本机回环或同源请求**；写操作还要求 `x-dsh-ebook: 1` 请求头（浏览器跨站请求带它会触发预检，从而被挡住）
-- 账号密码、cookie、微信读书令牌保存在本机 `settings.json`；接口不回传密码、cookie 与 refreshToken，只回「有没有存过」
+- 账号密码、cookie、微信读书 refreshToken **加密后**存放在本机 `settings.json`：AES-256-GCM，密钥单独放在同目录 `secrets.key`
+  - Windows 用 DPAPI（当前用户）包一层密钥，换用户 / 换机器解不开；其他系统密钥文件权限为 `0600`
+  - `settings.json` 与 `secrets.key` 落盘后收紧权限（Windows：只留当前用户与 SYSTEM）
+  - 老版本留下的明文凭据在加载时自动迁移成密文；密钥丢失时不会覆盖原密文，设置页会提示重新填写
+  - 接口不回传密码、cookie 与 refreshToken，只回「有没有存过」与设备尾号
 - 书目录相关接口只接受书库根下的一级目录名，`..`、`.` 与含分隔符的名字一律拒绝
 - OPDS **没有鉴权**，默认只监听 `127.0.0.1`；要给手机 / 阅读器用才改成 `0.0.0.0`
 - 本地模型下载会校验字节数与 sha256；`llama-server` 只监听 `127.0.0.1` 的随机端口，插件退出时关闭
@@ -300,6 +317,7 @@ Kindle 推送没有实现：生成 `book.epub` 后用邮箱发到你的 `@kindle
 ## 已知限制
 
 - **本地 OCR 的自动运行库只提供 Windows x64**；macOS / Linux 需要自己装 llama.cpp 并让 `llama-server` 出现在 PATH（没装则自动用视觉模型）
+- **`/ebook` 的开启状态只对当前会话、当前进程有效**；重启 DSH 或重载插件后需要重新输入 `/ebook`
 - OCR 质量取决于所选模型；认不出的字由模型用 `▢` 占位，失败页码记入 `meta.json`
 - Z-Library 需要账号，额度用完会直接给明确提示
 - mobi / azw3 只登记不解析，要正文请选 epub 或 pdf

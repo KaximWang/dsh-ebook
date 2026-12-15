@@ -155,6 +155,21 @@ window.__ModuleLoader__.load({
       return `${Math.max(1, Math.round(value / 1024))} KB`
     }
 
+    /**
+     * 把密钥保护方式翻成给人看的话。
+     * @param {string} protection none / env / dpapi / file / unknown
+     * @returns {string}
+     */
+    function secretsProtectionLabel(protection) {
+      switch (protection) {
+        case 'dpapi': return '系统 DPAPI（当前用户）'
+        case 'file': return '权限受限的密钥文件'
+        case 'env': return '环境变量 DSH_EBOOK_SECRET_KEY'
+        case 'none': return '尚未生成'
+        default: return '未知'
+      }
+    }
+
     /** 书库面板：网格 + 详情。作为 main 面板常驻渲染，由侧栏图标切换。 */
     function LibraryPanel(props) {
       // 由 apply 注入：跳到插件详情页（设置在那里）
@@ -1699,6 +1714,17 @@ window.__ModuleLoader__.load({
         )
         : null
 
+      // 凭据加密状态提示（放在两个含凭据的分区里）
+      const secretsHint = state?.secrets
+        ? h('div', {
+          style: {
+            fontSize: 11, lineHeight: 1.7,
+            color: state.secrets.error ? C.err : C.dim,
+          },
+        }, state.secrets.error
+          || `settings.json 里的密码 / Cookie / refreshToken 均以 AES-256-GCM 加密保存；密钥保护：${secretsProtectionLabel(state.secrets.protection)}。`)
+        : null
+
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, color: C.text } },
 
         error ? h('div', {
@@ -1936,6 +1962,7 @@ window.__ModuleLoader__.load({
             : h('div', null,
               h('button', { style: button(), onClick: () => setShowForm(true) }, '+ 添加账号'),
             ),
+          secretsHint,
         ),
 
         h(Section, {
@@ -2212,8 +2239,9 @@ window.__ModuleLoader__.load({
             ),
 
           h('div', { style: { fontSize: 11, color: C.dim, lineHeight: 1.7 } },
-            '同一个 vid 重复扫码只会更新原账号，不会越加越多。账号只存本机 settings.json，'
+            '同一个 vid 重复扫码只会更新原账号，不会越加越多。账号只存本机 settings.json（加密存储），'
             + '接口不回传 refreshToken。'),
+          secretsHint,
         ),
 
         h(Section, {

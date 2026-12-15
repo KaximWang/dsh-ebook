@@ -568,6 +568,7 @@ export function registerSettingsApi(ctx, deps) {
           libraryDir: settings.libraryDir || library.root,
           effectiveDir: library.root,
           version: updateChecker?.status?.().current ?? '',
+          secrets: settings.secretsInfo,
           platforms: PLATFORMS,
           accounts: settings.listAccounts(),
           books: library.count(),

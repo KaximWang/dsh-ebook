@@ -7,6 +7,13 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import {
+  SecretBox,
+  eachSecret,
+  protectSecrets,
+  unprotectSecrets,
+  restrictPermissions,
+} from './secrets.js'
 
 /**
  * 空的模型指定（留空表示跟随会话默认）。
@@ -70,10 +77,18 @@ function normalizeWereadAccounts(value) {
 export class Settings {
   /**
    * @param {string} root 插件配置目录。
+   * @param {object} [options] 选项。
+   * @param {SecretBox} [options.secretBox] 自定义加解密器（测试用）。
+   * @param {object} [options.secrets] 传给 SecretBox 的选项。
    */
-  constructor(root) {
+  constructor(root, options = {}) {
     this.root = root
     this.file = join(root, 'settings.json')
+    this.secretBox = options.secretBox ?? new SecretBox({ dir: root, ...(options.secrets ?? {}) })
+    /** 解密失败的密文：用户没重填前原样保留，避免保存时丢凭据 */
+    this.unreadableSecrets = []
+    /** 凭据解密失败的提示，给设置页展示 */
+    this.secretsError = ''
     this.data = {
       libraryDir: '',
       accounts: [],
@@ -99,33 +114,57 @@ export class Settings {
    */
   load() {
     if (!existsSync(this.file)) return
+    let parsed
     try {
-      const parsed = JSON.parse(readFileSync(this.file, 'utf8'))
-      this.data = {
-        libraryDir: typeof parsed.libraryDir === 'string' ? parsed.libraryDir : '',
-        accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
-        models: {
-          ocr: normalizeModel(parsed.models?.ocr),
-          translate: normalizeModel(parsed.models?.translate),
-          read: normalizeModel(parsed.models?.read),
-        },
-        translateViaSubagent: parsed.translateViaSubagent === true,
-        showSidebarIcon: parsed.showSidebarIcon !== false,
-        wereadAccounts: normalizeWereadAccounts(parsed.wereadAccounts),
-        wereadActiveId: typeof parsed.wereadActiveId === 'string' ? parsed.wereadActiveId : '',
-        localOcr: {
-          enabled: parsed.localOcr?.enabled === true,
-          mode: parsed.localOcr?.mode === 'document' ? 'document' : 'text',
-        },
-        opds: {
-          host: typeof parsed.opds?.host === 'string' ? parsed.opds.host : '',
-          port: Number.isFinite(Number(parsed.opds?.port)) ? Number(parsed.opds.port) : 0,
-          autoStart: typeof parsed.opds?.autoStart === 'boolean' ? parsed.opds.autoStart : null,
-        },
-      }
-      // 老版本只有单份 weread 凭据：迁移成一个账号，避免升级后要重新扫码
-      this.migrateLegacyWeread(parsed.weread)
-    } catch { /* 损坏就用默认值 */ }
+      parsed = JSON.parse(readFileSync(this.file, 'utf8'))
+    } catch {
+      return /* 损坏就用默认值 */
+    }
+
+    // 老文件里的明文凭据：记下来，解析完立刻重写成密文
+    let hadPlaintext = false
+    eachSecret(parsed, (target, field) => {
+      const value = target[field]
+      if (typeof value === 'string' && value && !SecretBox.isEncrypted(value)) hadPlaintext = true
+    })
+
+    // 密文解回内存；解不开的记下原密文，等用户重填前原样写回
+    this.unreadableSecrets = []
+    this.secretsError = ''
+    unprotectSecrets(parsed, this.secretBox, failure => {
+      this.unreadableSecrets.push(failure)
+      const code = failure.error?.code
+      this.secretsError = code === 'ERR_KEY_UNAVAILABLE' || code === 'ERR_KEY_MISSING'
+        ? '凭据无法解密：密钥不可用（换过用户或机器），请重新填写或重新登录'
+        : '部分凭据无法解密（密钥不匹配或密文被改过），请重新填写'
+    })
+
+    this.data = {
+      libraryDir: typeof parsed.libraryDir === 'string' ? parsed.libraryDir : '',
+      accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
+      models: {
+        ocr: normalizeModel(parsed.models?.ocr),
+        translate: normalizeModel(parsed.models?.translate),
+        read: normalizeModel(parsed.models?.read),
+      },
+      translateViaSubagent: parsed.translateViaSubagent === true,
+      showSidebarIcon: parsed.showSidebarIcon !== false,
+      wereadAccounts: normalizeWereadAccounts(parsed.wereadAccounts),
+      wereadActiveId: typeof parsed.wereadActiveId === 'string' ? parsed.wereadActiveId : '',
+      localOcr: {
+        enabled: parsed.localOcr?.enabled === true,
+        mode: parsed.localOcr?.mode === 'document' ? 'document' : 'text',
+      },
+      opds: {
+        host: typeof parsed.opds?.host === 'string' ? parsed.opds.host : '',
+        port: Number.isFinite(Number(parsed.opds?.port)) ? Number(parsed.opds.port) : 0,
+        autoStart: typeof parsed.opds?.autoStart === 'boolean' ? parsed.opds.autoStart : null,
+      },
+    }
+    // 老版本只有单份 weread 凭据：迁移成一个账号，避免升级后要重新扫码
+    this.migrateLegacyWeread(parsed.weread)
+    // 明文凭据（或旧结构迁移后）立刻加密落盘
+    if (hadPlaintext) this.save()
   }
 
   /**
@@ -150,12 +189,31 @@ export class Settings {
   }
 
   /**
-   * 原子写盘。
+   * 原子写盘：敏感字段先加密再写，权限收紧。
+   * 加密失败会直接抛错，绝不把明文写下去。
    */
   save() {
+    const copy = JSON.parse(JSON.stringify(this.data))
+    // 解不开的旧密文：用户还没重填时原样写回，避免保存别的设置就把凭据丢了
+    if (this.unreadableSecrets.length > 0) {
+      eachSecret(copy, (target, field, context) => {
+        if (target[field]) return
+        const previous = this.unreadableSecrets.find(item => item.context === context)
+        if (previous) target[field] = previous.token
+      })
+    }
+    protectSecrets(copy, this.secretBox)
+    const text = `${JSON.stringify(copy, null, 2)}\n`
     const temporary = `${this.file}.${process.pid}.tmp`
-    writeFileSync(temporary, `${JSON.stringify(this.data, null, 2)}\n`, 'utf8')
+    writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 })
+    restrictPermissions(temporary)
     renameSync(temporary, this.file)
+    restrictPermissions(this.file)
+  }
+
+  /** @returns {{protection:string, keyProtected:boolean, error:string}} 凭据加密状态（给设置页提示用）。 */
+  get secretsInfo() {
+    return { ...this.secretBox.describe(), error: this.secretsError || '' }
   }
 
   /** @returns {string} 当前下载目录。 */
