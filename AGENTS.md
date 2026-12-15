@@ -71,6 +71,11 @@ PowerShell 5.1 对**无 BOM** 的 UTF-8 脚本按 ANSI 解析。脚本里只要�
   })
   ```
 
+## 版本号约定
+
+**除非用户特意说明，版本号只推进第三位修订号（patch）**：`0.8.0 → 0.8.1 → 0.8.2`，不升 minor/major。
+一次发版可以攒多个提交；发版流程：改 `package.json` 版本、补 README 更新日志、`git tag v<版本>`、推送 tag 触发 Release。
+
 ## 避免用 PowerShell 改源码
 
 历史教训：用 `Get-Content -Raw` 读 JS 源码再 `Set-Content` 写回，

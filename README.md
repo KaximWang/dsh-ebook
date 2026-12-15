@@ -20,7 +20,7 @@ DSH（DeepSeek Harness）插件。EPUB / PDF 解析后产出 Markdown 分章给�
 扫描件可以走视觉模型，也可以**下载 0.8B 的 Xiaomi-OCR-0 在本地离线识别**。
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.8.0-blue)](https://github.com/KaximWang/dsh-ebook/releases)
+[![Version](https://img.shields.io/badge/version-0.8.1-blue)](https://github.com/KaximWang/dsh-ebook/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#已知限制)
 
 ## 功能
@@ -43,7 +43,7 @@ DSH（DeepSeek Harness）插件。EPUB / PDF 解析后产出 Markdown 分章给�
 **从 GitHub Release 安装（推荐）** —— 在 profile 目录（`~/.dsh/profiles/<name>`，Windows 下是 `C:\Users\<你>\.dsh\profiles\desktop`）里：
 
 ```bash
-pnpm add https://github.com/KaximWang/dsh-ebook/releases/download/v0.8.0/dsh-ebook-0.8.0.tgz
+pnpm add https://github.com/KaximWang/dsh-ebook/releases/download/v0.8.1/dsh-ebook-0.8.1.tgz
 ```
 
 再把 `dsh-ebook` 加进同目录 `package.json` 的 `dsh.profile.bundles`：
@@ -334,13 +334,14 @@ pnpm install
 - 改 `client.js` 后重载插件并刷新页面（插件页会显示界面构建时间，用来确认浏览器加载的是新代码）
 - 打 tag `v*` 会触发 GitHub Actions 自动打包并挂到 Release
 
-**发版节奏**：不每次改动都发版。零散修复与文档改动先攒在 `main`，凑成一批再发 patch；
-有明显的新能力才升 minor（0.x），尽量别让版本号跑得比功能快。
+**发版节奏**：除非特意说明，版本号只推进第三位修订号（patch，如 `0.8.0 → 0.8.1`），不升 minor。
+零散修复与文档改动先攒在 `main`，凑成一批再发。
 
 ## 更新日志
 
 | 版本 | 变化 |
 | --- | --- |
+| 0.8.1 | 凭据落盘加密（AES-256-GCM，密钥由 DPAPI / 受限文件保护，旧明文自动迁移，文件权限收紧）；电子书工具默认隐藏，输入 `/ebook` 按需启用（`/ebook off` 关闭、`/ebook status` 查看，执行期有守卫） |
 | 0.8.0 | 微信读书多账号（扫码合并 / 手填 / 设为当前 / 验证 / 删除，推送时选账号）；补齐阅读器（OPDS）界面（开关、端口、局域网、二维码）；「检查更新」改为只在点按钮时联网；项目迁到 `KaximWang/dsh-ebook` |
 | 0.7.0 | 新增「检查更新」；修复本地 OCR 冷启动并发回退、localhost 被代理、spawn 异常、下载中删除竞态；本地块不再依赖模型列表；支持 PATH 里的 llama-server；清理死代码与仓库杂物 |
 | 0.6.0 | 接入本地 OCR（Xiaomi-OCR-0）：设置里开关 + 下载/删除模型、纯文本/整页 Markdown 两种模式、失败自动回退                                      |
