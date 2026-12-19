@@ -1,8 +1,8 @@
 {
   "name": "dsh-ebook",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "type": "module",
-  "description": "给人和 AI 读的电子书库：多源搜书下载、扫描件 OCR、逐章翻译、封面与简介自动补齐、推送微信读书",
+  "description": "给人和 AI 读的电子书库：多源搜书下载、扫描件 OCR、逐章翻译、封面与简介自动补齐、推送微信读书与 Readest",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
@@ -63,6 +63,7 @@
     "ocr",
     "translation",
     "opds",
+    "readest",
     "library"
   ],
   "author": "KaximWang",

@@ -72,6 +72,30 @@ function normalizeWereadAccounts(value) {
 }
 
 /**
+ * 规范化 Readest 账号数组：补 id、补默认名、丢掉非对象项。
+ * @param {unknown} value 原始数组。
+ * @returns {Array<object>}
+ */
+function normalizeReadestAccounts(value) {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter(item => item && typeof item === 'object')
+    .map((item, index) => ({
+      id: typeof item.id === 'string' && item.id ? item.id : randomUUID(),
+      label: typeof item.label === 'string' && item.label.trim()
+        ? item.label.trim()
+        : `Readest ${index + 1}`,
+      email: String(item.email ?? ''),
+      userId: String(item.userId ?? ''),
+      accessToken: String(item.accessToken ?? ''),
+      refreshToken: String(item.refreshToken ?? ''),
+      expiresAt: Number.isFinite(Number(item.expiresAt)) ? Number(item.expiresAt) : 0,
+      source: typeof item.source === 'string' ? item.source : 'qr',
+      updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+    }))
+}
+
+/**
  * 设置存储。
  */
 export class Settings {
@@ -97,9 +121,14 @@ export class Settings {
       translateViaSubagent: false,
       // 是否在侧栏显示书库图标（关闭后需要重启 DSH 才消失）
       showSidebarIcon: true,
+      // 是否默认向所有对话提供电子书工具（关闭时按对话用 /ebook 开启，省 schema token）
+      toolsDefaultEnabled: false,
       // 微信读书推送凭据（墨水屏端接口需要）；支持多账号
       wereadAccounts: [],
       wereadActiveId: '',
+      // Readest 推送凭据（官方 Send to Readest 收件箱）；支持多账号
+      readestAccounts: [],
+      readestActiveId: '',
       // 本地 OCR（Xiaomi-OCR-0）：是否启用，以及识别模式
       localOcr: { enabled: false, mode: 'text' },
       // 阅读器（OPDS）：留空表示跟随插件 Config，设置页改过就以这里为准
@@ -149,8 +178,11 @@ export class Settings {
       },
       translateViaSubagent: parsed.translateViaSubagent === true,
       showSidebarIcon: parsed.showSidebarIcon !== false,
+      toolsDefaultEnabled: parsed.toolsDefaultEnabled === true,
       wereadAccounts: normalizeWereadAccounts(parsed.wereadAccounts),
       wereadActiveId: typeof parsed.wereadActiveId === 'string' ? parsed.wereadActiveId : '',
+      readestAccounts: normalizeReadestAccounts(parsed.readestAccounts),
+      readestActiveId: typeof parsed.readestActiveId === 'string' ? parsed.readestActiveId : '',
       localOcr: {
         enabled: parsed.localOcr?.enabled === true,
         mode: parsed.localOcr?.mode === 'document' ? 'document' : 'text',
@@ -441,6 +473,22 @@ export class Settings {
     return this.data.showSidebarIcon
   }
 
+  /** @returns {boolean} 是否默认向所有对话提供电子书工具。 */
+  get toolsDefaultEnabled() {
+    return this.data.toolsDefaultEnabled === true
+  }
+
+  /**
+   * 设置默认是否调用电子书工具。
+   * @param {boolean} value 开关。
+   * @returns {boolean}
+   */
+  setToolsDefaultEnabled(value) {
+    this.data.toolsDefaultEnabled = value === true
+    this.save()
+    return this.data.toolsDefaultEnabled
+  }
+
   /** @returns {Array<{id:string, label:string, vid:string, refreshToken:string, deviceId:string, source:string, updatedAt:string}>} 全部微信读书账号（原始凭据）。 */
   get wereadAccounts() {
     return Array.isArray(this.data.wereadAccounts) ? this.data.wereadAccounts : []
@@ -594,5 +642,148 @@ export class Settings {
     const activeId = this.wereadActiveId
     if (activeId) this.updateWereadAccount(activeId, { vid: '', refreshToken: '', deviceId: '' })
     return this.weread
+  }
+
+  /** @returns {Array<{id:string, label:string, email:string, userId:string, accessToken:string, refreshToken:string, expiresAt:number, source:string, updatedAt:string}>} 全部 Readest 账号（原始凭据）。 */
+  get readestAccounts() {
+    return Array.isArray(this.data.readestAccounts) ? this.data.readestAccounts : []
+  }
+
+  /** @returns {string} 当前用于推送的 Readest 账号 id。 */
+  get readestActiveId() {
+    const id = String(this.data.readestActiveId ?? '')
+    if (id && this.readestAccounts.some(account => account.id === id)) return id
+    return this.readestAccounts[0]?.id ?? ''
+  }
+
+  /**
+   * 取某个 Readest 账号的原始凭据。
+   * @param {string} [id] 账号 id，省略取当前账号。
+   * @returns {{id:string, label:string, email:string, userId:string, accessToken:string, refreshToken:string, expiresAt:number}}
+   */
+  readestAccount(id) {
+    const target = id ? this.readestAccounts.find(account => account.id === id) : null
+    const account = target ?? this.readestAccounts.find(item => item.id === this.readestActiveId)
+    if (!account) {
+      return { id: '', label: '', email: '', userId: '', accessToken: '', refreshToken: '', expiresAt: 0 }
+    }
+    return {
+      id: account.id,
+      label: account.label,
+      email: account.email,
+      userId: account.userId,
+      accessToken: account.accessToken,
+      refreshToken: account.refreshToken,
+      expiresAt: account.expiresAt,
+    }
+  }
+
+  /** @returns {object} 当前 Readest 账号凭据（推送 / 验证用）。 */
+  get readest() {
+    return this.readestAccount()
+  }
+
+  /** @returns {boolean} 当前 Readest 账号凭据是否够用。 */
+  get readestReady() {
+    const account = this.readest
+    return Boolean(account.refreshToken || account.accessToken)
+  }
+
+  /**
+   * 对外展示的 Readest 账号列表：抹掉 accessToken / refreshToken。
+   * @returns {Array<object>}
+   */
+  listReadestAccounts() {
+    const activeId = this.readestActiveId
+    return this.readestAccounts.map(account => ({
+      id: account.id,
+      label: account.label,
+      email: account.email,
+      hasToken: Boolean(account.accessToken || account.refreshToken),
+      ready: Boolean(account.refreshToken || account.accessToken),
+      source: account.source ?? 'qr',
+      updatedAt: account.updatedAt ?? '',
+      active: account.id === activeId,
+    }))
+  }
+
+  /**
+   * 新增一个 Readest 账号。
+   * @param {object} input 账号信息（label / email / userId / accessToken / refreshToken / expiresAt / source）。
+   * @returns {object} 原始账号记录。
+   */
+  addReadestAccount(input) {
+    const list = this.readestAccounts
+    const index = list.length + 1
+    const account = {
+      id: randomUUID(),
+      label: String(input?.label ?? '').trim() || String(input?.email ?? '').trim() || `Readest ${index}`,
+      email: String(input?.email ?? '').trim(),
+      userId: String(input?.userId ?? '').trim(),
+      accessToken: String(input?.accessToken ?? '').trim(),
+      refreshToken: String(input?.refreshToken ?? '').trim(),
+      expiresAt: Number.isFinite(Number(input?.expiresAt)) ? Number(input.expiresAt) : 0,
+      source: String(input?.source ?? 'qr'),
+      updatedAt: new Date().toISOString(),
+    }
+    this.data.readestAccounts = [...list, account]
+    // 第一个账号自动设为当前
+    if (!this.data.readestActiveId) this.data.readestActiveId = account.id
+    this.save()
+    return account
+  }
+
+  /**
+   * 更新 Readest 账号；只改传进来的字段。
+   * @param {string} id 账号 id。
+   * @param {object} patch 变更（label / email / userId / accessToken / refreshToken / expiresAt / source）。
+   * @returns {object|null}
+   */
+  updateReadestAccount(id, patch) {
+    const list = this.readestAccounts.map(account => {
+      if (account.id !== id) return account
+      const next = { ...account }
+      if (patch?.label !== undefined) next.label = String(patch.label).trim() || account.label
+      if (patch?.email !== undefined) next.email = String(patch.email).trim()
+      if (patch?.userId !== undefined) next.userId = String(patch.userId).trim()
+      if (patch?.accessToken !== undefined) next.accessToken = String(patch.accessToken).trim()
+      if (patch?.refreshToken !== undefined) next.refreshToken = String(patch.refreshToken).trim()
+      if (patch?.expiresAt !== undefined) next.expiresAt = Number.isFinite(Number(patch.expiresAt)) ? Number(patch.expiresAt) : 0
+      if (patch?.source !== undefined) next.source = String(patch.source)
+      next.updatedAt = new Date().toISOString()
+      return next
+    })
+    const found = list.find(account => account.id === id)
+    if (!found) return null
+    this.data.readestAccounts = list
+    this.save()
+    return found
+  }
+
+  /**
+   * 删除 Readest 账号；删的正好是当前账号时自动切到第一个。
+   * @param {string} id 账号 id。
+   * @returns {boolean} 是否删掉了。
+   */
+  removeReadestAccount(id) {
+    const list = this.readestAccounts
+    const next = list.filter(account => account.id !== id)
+    if (next.length === list.length) return false
+    this.data.readestAccounts = next
+    if (this.data.readestActiveId === id) this.data.readestActiveId = next[0]?.id ?? ''
+    this.save()
+    return true
+  }
+
+  /**
+   * 切换当前 Readest 推送账号。
+   * @param {string} id 账号 id。
+   * @returns {boolean} 是否切换成功。
+   */
+  setReadestActive(id) {
+    if (!this.readestAccounts.some(account => account.id === id)) return false
+    this.data.readestActiveId = id
+    this.save()
+    return true
   }
 }

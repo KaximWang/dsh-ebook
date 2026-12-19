@@ -5,8 +5,10 @@
  * 省掉：默认对每个 agent 用 `tools.restrict({ deny })` 隐藏它们，
  * 用户在输入框里输入 `/ebook` 才放出来；`/ebook off` 再藏回去。
  *
- * 状态只保存在本进程、按 agent 维度：DSH 重启 / 插件重载后恢复默认隐藏，
- * 需要再次输入 `/ebook`。
+ * 默认状态由设置页「工具调用」开关决定（默认关闭）：
+ * - 关闭：每个 agent 默认隐藏，`/ebook` 只放行当前 agent（不影响其他对话）；
+ * - 开启：每个 agent 默认放行，仍可用 `/ebook off` 单独关闭某个对话。
+ * 按 agent 手动切换的状态只保存在本进程，DSH 重启 / 插件重载后恢复全局默认。
  */
 
 /** 默认隐藏的电子书工具名（实际值以 tools 注册出来的为准，构造时可传）。 */
@@ -26,11 +28,13 @@ export class EbookToolGate {
   /**
    * @param {object} [options] 选项。
    * @param {string[]} [options.names] 工具名列表。
+   * @param {boolean} [options.defaultEnabled] 新 agent 是否默认放行。
    * @param {(line:string)=>void} [options.log] 日志。
    */
   constructor(options = {}) {
     this.names = [...new Set(options.names ?? DEFAULT_EBOOK_TOOLS)]
     this.log = options.log ?? (() => {})
+    this.defaultEnabled = options.defaultEnabled === true
     /** @type {Map<object, {active:boolean, mask:((()=>void)|null)}>} */
     this.entries = new Map()
   }
@@ -49,7 +53,8 @@ export class EbookToolGate {
     const entry = { active: false, mask: null }
     this.entries.set(agent, entry)
     try {
-      this.hide(agent, entry)
+      if (this.defaultEnabled) this.unmask(entry)
+      else this.hide(agent, entry)
       return true
     } catch (error) {
       this.entries.delete(agent)
@@ -67,6 +72,17 @@ export class EbookToolGate {
     if (entry.mask) return
     entry.active = false
     entry.mask = agent.ctx.tools.restrict({ deny: this.names })
+  }
+
+  /**
+   * 去掉「拒绝这些工具」的掩码，让 agent 看到电子书工具。
+   * @param {{active:boolean, mask:((()=>void)|null)}} entry 条目。
+   */
+  unmask(entry) {
+    const mask = entry.mask
+    entry.mask = null
+    entry.active = true
+    try { mask?.() } catch { /* 已撤销 */ }
   }
 
   /**
@@ -98,10 +114,7 @@ export class EbookToolGate {
     if (!this.attach(agent)) return false
     const entry = this.entries.get(agent)
     if (entry.active) return true
-    const mask = entry.mask
-    entry.mask = null
-    entry.active = true
-    try { mask?.() } catch { /* 已撤销 */ }
+    this.unmask(entry)
     this.log('电子书工具已启用（本会话）')
     return true
   }
@@ -124,6 +137,33 @@ export class EbookToolGate {
     }
     this.log('电子书工具已隐藏（本会话）')
     return true
+  }
+
+  /**
+   * 切换全局默认：对所有已接管的 agent 生效，也决定之后新 agent 的初始状态。
+   * 单个 agent 之后仍可用 `/ebook` / `/ebook off` 单独覆盖，不影响其他对话。
+   * @param {boolean} enabled 是否默认放行。
+   * @returns {boolean} 新的默认状态。
+   */
+  setDefault(enabled) {
+    const next = enabled === true
+    this.defaultEnabled = next
+    for (const [agent, entry] of this.entries) {
+      try {
+        if (next) {
+          if (!entry.active) this.unmask(entry)
+        } else {
+          entry.active = false
+          this.hide(agent, entry)
+        }
+      } catch (error) {
+        this.log(`切换电子书工具默认状态失败：${error.message}`)
+      }
+    }
+    this.log(next
+      ? '电子书工具默认开启（所有对话）'
+      : '电子书工具默认关闭（可在对话里用 /ebook 单独开启）')
+    return this.defaultEnabled
   }
 
   /**
@@ -195,8 +235,8 @@ export function createEbookCommand(deps) {
         return {
           kind: 'success',
           text: gate.isActive(agent)
-            ? `电子书工具：已启用（${names.join(' / ')}）`
-            : '电子书工具：未启用（输入 /ebook 开启）',
+            ? `电子书工具：已启用（${names.join(' / ')}）${gate.defaultEnabled ? '；全局默认：开启' : ''}`
+            : `电子书工具：未启用（输入 /ebook 开启）${gate.defaultEnabled ? '；全局默认：开启，本对话可用 /ebook 打开' : '；全局默认：关闭'}`,
         }
       }
       return { kind: 'error', text: '用法：/ebook [on | off | status]' }

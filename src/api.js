@@ -16,6 +16,12 @@ import { fetchProfile as fetchZlibProfile } from './sources/zlib.js'
 import { findCovers, downloadCover } from './cover-web.js'
 import { lookupBookInfo } from './bookinfo.js'
 import { pushToWeread, mintAccessToken } from './push/weread.js'
+import {
+  pushToReadest,
+  requestDeviceCode as requestReadestDeviceCode,
+  pollDeviceSession as pollReadestDeviceSession,
+  fetchReadestInbox,
+} from './push/readest.js'
 import { requestQr, pollOnce, exchange } from './weread-qrlogin.js'
 
 const PREFIX = '/dsh-ebook/api'
@@ -143,6 +149,12 @@ function sendImageBuffer(res, data, mediaType) {
  * id -> { uuid, status, message, createdAt, expiresAt, cancelled }
  */
 const qrSessions = new Map()
+
+/**
+ * Readest 设备登录会话。
+ * id -> { deviceCode, userCode, verificationUri, status, message, expiresAt, interval, lastPollAt, cancelled }
+ */
+const readestSessions = new Map()
 
 /**
  * 把二维码内容渲染成 data URL，前端直接塞给 img。
@@ -334,7 +346,7 @@ function sendJson(res, status, payload) {
   res.end(body)
 }
 
-/** 可推送到微信读书的文件类型。 */
+/** 可推送到微信读书 / Readest 的文件类型。 */
 const PUSHABLE = /\.(epub|pdf|mobi|azw3|txt)$/i
 
 /** 译本语言代码到中文名，用于列表文案与推送用的文件名。 */
@@ -393,9 +405,10 @@ function pushCandidates(dir, meta) {
       : files.find(name => PUSHABLE.test(name) && !/^book\.[^/\\]+\.[a-z0-9]+$/i.test(name)))
   add(original, 'original', '')
 
-  // 译本：book.zh.epub / book.English.epub 这类，按文件名排序保证稳定
+  // 译本：book.zh.epub / book.English.epub 这类，按文件名排序保证稳定；
+  // 双语对照版（book.zh.bilingual.epub）只在本机阅读，不作为推送候选
   const translated = files
-    .filter(name => /^book\.[^/\\]+\.(epub|pdf|mobi|azw3|txt)$/i.test(name))
+    .filter(name => /^book\.[^/\\]+\.(epub|pdf|mobi|azw3|txt)$/i.test(name) && !/\.bilingual\.(epub|pdf|mobi|azw3|txt)$/i.test(name))
     .sort()
   for (const name of translated) {
     const lang = name.replace(/^book\./i, '').replace(/\.(epub|pdf|mobi|azw3|txt)$/i, '')
@@ -542,7 +555,7 @@ function checkDirectory(dir) {
 export function registerSettingsApi(ctx, deps) {
   const {
     settings, getLibrary, switchLibrary, dataDir, llm, log = () => {},
-    ai, translateText, localOcr, opdsServer, updateChecker,
+    ai, translateText, localOcr, opdsServer, updateChecker, updateManager, toolGate,
   } = deps
 
   const handler = async (req, res) => {
@@ -575,6 +588,7 @@ export function registerSettingsApi(ctx, deps) {
           uiBuild: uiBuildStamp(),
           translateViaSubagent: settings.translateViaSubagent,
           showSidebarIcon: settings.showSidebarIcon,
+          toolsDefaultEnabled: settings.toolsDefaultEnabled,
           wereadReady: settings.wereadReady,
           // 多账号：列表里 deviceId 只留尾部，refreshToken 从不下发
           wereadAccounts: settings.listWereadAccounts(),
@@ -585,6 +599,10 @@ export function registerSettingsApi(ctx, deps) {
               ? { vid: active.vid, deviceId: active.deviceIdTail, hasToken: active.hasToken }
               : { vid: '', deviceId: '', hasToken: false }
           })(),
+          readestReady: settings.readestReady,
+          // Readest 多账号：同样只下发「有没有凭据」，token 从不下发
+          readestAccounts: settings.listReadestAccounts(),
+          readestActiveId: settings.readestActiveId,
           // 取书与登录都会走这套网络设置，显示出来便于判断「是不是代理没生效」
           network: {
             proxy: currentProxy(),
@@ -742,7 +760,7 @@ export function registerSettingsApi(ctx, deps) {
       if (path === '/weread/qr/cancel' && method === 'POST') {
         const body = await readJson(req).catch(() => ({}))
         const session = qrSessions.get(String(body.id ?? ''))
-        if (session) {
+        if (session && session.status !== 'done') {
           session.cancelled = true
           session.status = 'cancelled'
         }
@@ -887,6 +905,225 @@ export function registerSettingsApi(ctx, deps) {
         return
       }
 
+      // ===== Readest 推送（官方 Send to Readest 收件箱） =====
+
+      // 申请设备登录码：二维码内容是 Readest 的批准链接
+      if (path === '/readest/qr/start' && method === 'POST') {
+        try {
+          const code = await requestReadestDeviceCode({ signal: AbortSignal.timeout(20_000) })
+          const id = randomUUID()
+          const session = {
+            id,
+            deviceCode: code.deviceCode,
+            userCode: code.userCode,
+            verificationUri: code.verificationUri,
+            verificationUriComplete: code.verificationUriComplete,
+            status: 'waiting',
+            message: `用已登录 Readest 的手机或电脑扫码，或在浏览器打开链接批准（验证码 ${code.userCode}）`,
+            createdAt: Date.now(),
+            expiresAt: Date.now() + code.expiresIn * 1000,
+            interval: code.interval,
+            lastPollAt: 0,
+            cancelled: false,
+          }
+          readestSessions.set(id, session)
+          for (const [key, value] of readestSessions) {
+            if (Date.now() > value.expiresAt + 10 * 60_000) readestSessions.delete(key)
+          }
+          const image = await renderQr(code.verificationUriComplete)
+          sendJson(res, 200, {
+            id,
+            image,
+            userCode: code.userCode,
+            url: code.verificationUriComplete,
+            expiresIn: code.expiresIn,
+            interval: code.interval,
+            message: '用已登录 Readest 的设备扫码，或在浏览器打开批准页面',
+          })
+        } catch (error) {
+          sendJson(res, 500, { error: `获取 Readest 登录码失败：${error.message}` })
+        }
+        return
+      }
+
+      // 查询设备登录状态：按 Readest 给的 interval 去问一次 token 接口
+      if (path === '/readest/qr/status' && method === 'GET') {
+        const id = url.searchParams.get('id') ?? ''
+        const session = readestSessions.get(id)
+        if (!session) {
+          sendJson(res, 404, { error: '会话不存在或已过期' })
+          return
+        }
+        if (session.status === 'waiting' && Date.now() >= session.expiresAt) {
+          session.status = 'expired'
+          session.message = '验证码已过期，请重新获取'
+        }
+        const intervalMs = Math.max(1000, (Number(session.interval) || 5) * 1000)
+        if (session.status === 'waiting' && !session.cancelled && Date.now() - session.lastPollAt >= intervalMs) {
+          session.lastPollAt = Date.now()
+          try {
+            const result = await pollReadestDeviceSession(session.deviceCode, { signal: AbortSignal.timeout(15_000) })
+            if (session.cancelled) {
+              // 轮询返回前用户已经取消了
+            } else if (result.status === 'approved') {
+              const auth = result.session
+              const email = auth.user.email
+              const existing = settings.readestAccounts.find(account =>
+                (auth.user.id && account.userId === auth.user.id)
+                || (email && account.email === email))
+              if (existing) {
+                settings.updateReadestAccount(existing.id, {
+                  accessToken: auth.accessToken,
+                  refreshToken: auth.refreshToken,
+                  expiresAt: auth.expiresAt,
+                  userId: auth.user.id,
+                  email,
+                  source: 'qr',
+                })
+                settings.setReadestActive(existing.id)
+              } else {
+                const created = settings.addReadestAccount({
+                  label: email || `Readest ${settings.readestAccounts.length + 1}`,
+                  email,
+                  userId: auth.user.id,
+                  accessToken: auth.accessToken,
+                  refreshToken: auth.refreshToken,
+                  expiresAt: auth.expiresAt,
+                  source: 'qr',
+                })
+                settings.setReadestActive(created.id)
+              }
+              session.status = 'done'
+              session.message = `登录成功${email ? `（${email}）` : ''}`
+              log(`Readest 设备登录成功，账号=${email || auth.user.id || '未知'}`)
+            } else if (result.status === 'expired') {
+              session.status = 'expired'
+              session.message = '验证码已过期，请重新获取'
+            } else {
+              session.message = `等待在已登录 Readest 的设备上批准（验证码 ${session.userCode}）`
+            }
+          } catch (error) {
+            // 单次网络 / 服务错误不终止登录，客户端下次轮询继续问
+            session.message = `等待批准（${String(error.message).slice(0, 60)}）`
+          }
+        }
+        const remain = Math.max(0, Math.round((session.expiresAt - Date.now()) / 1000))
+        sendJson(res, 200, {
+          id,
+          status: session.status,
+          message: session.message,
+          remain,
+          ready: settings.readestReady,
+          done: session.status === 'done',
+        })
+        return
+      }
+
+      // 取消设备登录
+      if (path === '/readest/qr/cancel' && method === 'POST') {
+        const body = await readJson(req).catch(() => ({}))
+        const session = readestSessions.get(String(body.id ?? ''))
+        if (session && session.status !== 'done') {
+          session.cancelled = true
+          session.status = 'cancelled'
+          session.message = '已取消'
+        }
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      // Readest 账号列表
+      if (path === '/readest/accounts' && method === 'GET') {
+        sendJson(res, 200, {
+          accounts: settings.listReadestAccounts(),
+          activeId: settings.readestActiveId,
+          ready: settings.readestReady,
+        })
+        return
+      }
+
+      // 单个 Readest 账号：改名 / 设为当前 / 删除
+      const readestAccountMatch = /^\/readest\/accounts\/([^/]+)$/.exec(path)
+      if (readestAccountMatch) {
+        const id = decodeURIComponent(readestAccountMatch[1])
+        if (method === 'PATCH') {
+          const body = await readJson(req)
+          const patch = {}
+          if (body.label !== undefined) patch.label = String(body.label)
+          const updated = settings.updateReadestAccount(id, patch)
+          if (!updated) {
+            sendJson(res, 404, { error: '没有这个账号' })
+            return
+          }
+          if (body.active === true) settings.setReadestActive(id)
+          sendJson(res, 200, {
+            ok: true,
+            accounts: settings.listReadestAccounts(),
+            activeId: settings.readestActiveId,
+            message: '账号已更新',
+          })
+          return
+        }
+        if (method === 'DELETE') {
+          if (!settings.removeReadestAccount(id)) {
+            sendJson(res, 404, { error: '没有这个账号' })
+            return
+          }
+          log('已删除一个 Readest 账号')
+          sendJson(res, 200, {
+            ok: true,
+            accounts: settings.listReadestAccounts(),
+            activeId: settings.readestActiveId,
+            message: '账号已删除',
+          })
+          return
+        }
+      }
+
+      // 验证某个 Readest 账号：读一次收件箱，必要时顺便刷新 token
+      const readestCheckMatch = /^\/readest\/accounts\/([^/]+)\/check$/.exec(path)
+      if (readestCheckMatch && method === 'POST') {
+        const id = decodeURIComponent(readestCheckMatch[1])
+        const account = settings.readestAccounts.find(item => item.id === id)
+        if (!account) {
+          sendJson(res, 404, { error: '没有这个账号' })
+          return
+        }
+        if (!account.refreshToken && !account.accessToken) {
+          sendJson(res, 400, { ok: false, error: '这个账号还没有登录凭据，请重新扫码登录' })
+          return
+        }
+        try {
+          const items = await fetchReadestInbox(
+            {
+              id: account.id,
+              accessToken: account.accessToken,
+              refreshToken: account.refreshToken,
+              expiresAt: account.expiresAt,
+            },
+            {
+              signal: AbortSignal.timeout(20_000),
+              onRefreshed: session => {
+                settings.updateReadestAccount(id, {
+                  accessToken: session.accessToken,
+                  refreshToken: session.refreshToken,
+                  expiresAt: session.expiresAt,
+                })
+              },
+            },
+          )
+          sendJson(res, 200, {
+            ok: true,
+            message: `登录有效（收件箱 ${items.length} 条记录）`,
+            accounts: settings.listReadestAccounts(),
+            activeId: settings.readestActiveId,
+          })
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: `验证失败：${error.message}` })
+        }
+        return
+      }
+
       // 可推送的版本列表：原书 + 各译本，供界面选择
       if (path === '/book/push-options' && method === 'GET') {
         const library = getLibrary()
@@ -897,14 +1134,16 @@ export function registerSettingsApi(ctx, deps) {
         }
         const meta = library.readMeta(dir)
         const options = pushCandidates(dir, meta)
+        const provider = url.searchParams.get('provider') === 'readest' ? 'readest' : 'weread'
         sendJson(res, 200, {
+          provider,
           dir: basename(dir),
           title: meta.title ?? basename(dir),
           translatedTo: meta.translated ?? '',
           options,
           // 多账号：界面让用户选推给哪个账号
-          accounts: settings.listWereadAccounts(),
-          activeId: settings.wereadActiveId,
+          accounts: provider === 'readest' ? settings.listReadestAccounts() : settings.listWereadAccounts(),
+          activeId: provider === 'readest' ? settings.readestActiveId : settings.wereadActiveId,
         })
         return
       }
@@ -960,6 +1199,14 @@ export function registerSettingsApi(ctx, deps) {
         } else {
           chosen = options.find(item => item.kind === 'original') ?? options[0]
         }
+        // 先读文件再起任务：读失败（文件被占/权限变化）不会留下一个永远 running 的任务
+        let bytes
+        try {
+          bytes = readFileSync(join(dir, chosen.file))
+        } catch (error) {
+          sendJson(res, 500, { error: `读取要推送的文件失败：${error.message}` })
+          return
+        }
         const task = startTask('weread', dirName)
         if (!task) {
           sendJson(res, 409, { error: '这本书正在推送，请等当前任务结束' })
@@ -968,7 +1215,7 @@ export function registerSettingsApi(ctx, deps) {
         const uploadName = pushUploadName(chosen, meta.title || dirName)
         task.push(`准备推送 ${chosen.label}：${uploadName}${account ? `（账号 ${account.label}）` : ''}`)
         pushToWeread({
-          bytes: readFileSync(join(dir, chosen.file)),
+          bytes,
           filename: uploadName,
           credentials,
           signal: AbortSignal.timeout(10 * 60_000),
@@ -981,6 +1228,101 @@ export function registerSettingsApi(ctx, deps) {
           file: chosen.file,
           label: chosen.label,
           message: `已开始推送到微信读书（${chosen.label}）`,
+        })
+        return
+      }
+
+      // 推送到 Readest（Send to Readest 收件箱）
+      if (path === '/book/push-readest' && method === 'POST') {
+        const body = await readJson(req)
+        const dirName = String(body.dir ?? '')
+        const library = getLibrary()
+        const dir = resolveBookDir(library, dirName)
+        if (!dir) {
+          sendJson(res, 404, { error: '这本书不在书库里' })
+          return
+        }
+        const accountId = String(body.accountId ?? '')
+        if (accountId && !settings.readestAccounts.some(item => item.id === accountId)) {
+          sendJson(res, 404, { error: '没有这个 Readest 账号' })
+          return
+        }
+        const account = accountId ? settings.readestAccount(accountId) : settings.readest
+        if (!account.refreshToken && !account.accessToken) {
+          sendJson(res, 400, {
+            error: accountId
+              ? `账号「${account.label || accountId}」还没有登录凭据，请重新扫码登录`
+              : '先在设置或书库详情里扫码登录 Readest',
+          })
+          return
+        }
+        const meta = library.readMeta(dir)
+        const options = pushCandidates(dir, meta)
+        if (options.length === 0) {
+          sendJson(res, 400, { error: '这本书没有可推送的 EPUB/PDF 文件' })
+          return
+        }
+        const requested = String(body.file ?? '')
+        let chosen
+        if (requested) {
+          chosen = options.find(item => item.file === requested)
+          if (!chosen) {
+            sendJson(res, 400, {
+              error: `没有这个可推送的版本：${requested}`,
+              options,
+            })
+            return
+          }
+        } else {
+          chosen = options.find(item => item.kind === 'original') ?? options[0]
+        }
+        let bytes
+        try {
+          bytes = readFileSync(join(dir, chosen.file))
+        } catch (error) {
+          sendJson(res, 500, { error: `读取要推送的文件失败：${error.message}` })
+          return
+        }
+        const task = startTask('readest', dirName)
+        if (!task) {
+          sendJson(res, 409, { error: '这本书正在推送到 Readest，请等当前任务结束' })
+          return
+        }
+        const uploadName = pushUploadName(chosen, meta.title || dirName)
+        task.push(`准备推送到 Readest：${uploadName}${account.label ? `（账号 ${account.label}）` : ''}`)
+        pushToReadest({
+          bytes,
+          filename: uploadName,
+          credentials: {
+            id: account.id,
+            accessToken: account.accessToken,
+            refreshToken: account.refreshToken,
+            expiresAt: account.expiresAt,
+          },
+          signal: AbortSignal.timeout(10 * 60_000),
+          onRefreshed: session => {
+            settings.updateReadestAccount(account.id, {
+              accessToken: session.accessToken,
+              refreshToken: session.refreshToken,
+              expiresAt: session.expiresAt,
+            })
+          },
+        })
+          .then(result => {
+            task.push(`已加入 Readest 收件箱（${result.inboxId}），打开 Readest 后自动导入`)
+            finishTask(task.id, {
+              status: 'done',
+              message: '已加入 Readest 收件箱，打开 Readest 后自动导入',
+              result: { inboxId: result.inboxId, status: 'pending', delivery: 'inbox' },
+            })
+          })
+          .catch(error => finishTask(task.id, { status: 'failed', message: error.message }))
+        sendJson(res, 202, {
+          ok: true,
+          taskId: task.id,
+          file: chosen.file,
+          label: chosen.label,
+          message: `已推送到 Readest 收件箱（${chosen.label}），打开 Readest 后自动导入`,
         })
         return
       }
@@ -1277,6 +1619,26 @@ export function registerSettingsApi(ctx, deps) {
         return
       }
 
+      // 切换电子书工具是否默认进入所有对话
+      if (path === '/tools-default' && method === 'POST') {
+        const body = await readJson(req)
+        if (typeof body.enabled !== 'boolean') {
+          sendJson(res, 400, { error: 'enabled 必须是布尔值' })
+          return
+        }
+        const saved = settings.setToolsDefaultEnabled(body.enabled)
+        if (toolGate?.setDefault) toolGate.setDefault(saved)
+        log(`电子书工具默认${saved ? '开启' : '关闭'}`)
+        sendJson(res, 200, {
+          ok: true,
+          toolsDefaultEnabled: saved,
+          message: saved
+            ? '已开启：所有对话默认提供电子书工具'
+            : '已关闭：默认不调用以省 token，可在对话里用 /ebook 单独开启',
+        })
+        return
+      }
+
       // 切换翻译执行方式（直接调用 / 子代理）
       if (path === '/translate-mode' && method === 'POST') {
         const body = await readJson(req)
@@ -1439,7 +1801,10 @@ export function registerSettingsApi(ctx, deps) {
           sendJson(res, 503, { error: '当前环境没有更新检查能力' })
           return
         }
-        sendJson(res, 200, updateChecker.status())
+        sendJson(res, 200, {
+          ...updateChecker.status(),
+          lastUpdate: updateManager?.readLast?.() ?? null,
+        })
         return
       }
 
@@ -1450,7 +1815,28 @@ export function registerSettingsApi(ctx, deps) {
           return
         }
         const status = await updateChecker.check({ force: true })
-        sendJson(res, 200, status)
+        sendJson(res, 200, {
+          ...status,
+          lastUpdate: updateManager?.readLast?.() ?? null,
+        })
+        return
+      }
+
+      // 一键更新：从 GitHub Release 下载 tgz，交给 DSH 插件管理器安装并重载
+      if (path === '/update/apply' && method === 'POST') {
+        if (!updateManager) {
+          sendJson(res, 503, { error: '当前环境没有更新能力' })
+          return
+        }
+        const result = await updateManager.apply()
+        sendJson(res, 200, {
+          ok: result.ok === true,
+          status: result.status ?? 200,
+          message: result.message ?? '',
+          application: result.application ?? '',
+          version: result.version ?? '',
+          lastUpdate: result.lastUpdate ?? updateManager.readLast(),
+        })
         return
       }
 

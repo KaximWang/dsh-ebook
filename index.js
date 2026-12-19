@@ -12,7 +12,7 @@ import { registerSettingsApi } from './src/api.js'
 import { configureNetwork } from './src/http.js'
 import { ingest, translateBook } from './src/pipeline.js'
 import { LocalOcr } from './src/local/index.js'
-import { ReleaseChecker } from './src/update.js'
+import { ReleaseChecker, UpdateManager } from './src/update.js'
 import { EbookToolGate, createEbookCommand } from './src/tool-gate.js'
 
 export const name = 'dsh-ebook'
@@ -137,6 +137,14 @@ export function apply(ctx, config) {
       return () => { defaultSelection = undefined }
     }, 'dsh-ebook: default model')
   })
+  // 插件管理器不是所有宿主都有：一键更新依赖它安装 GitHub Release 的 tgz
+  let pluginManager = null
+  ctx.inject(['pluginManager'], scoped => {
+    scoped.effect(() => {
+      pluginManager = scoped.pluginManager
+      return () => { pluginManager = null }
+    }, 'dsh-ebook: plugin manager')
+  })
 
   const ai = createAi({
     ctx,
@@ -150,11 +158,21 @@ export function apply(ctx, config) {
   const localOcr = new LocalOcr({ dataDir, settings, log })
   // 阅读器（OPDS）：默认只听回环，设置页可开/关、改端口、开局域网
   const opdsServer = new OpdsServer({ settings, config, getLibrary, log })
-  // 检查更新：只查 GitHub Releases 并提示，不自动安装
+  // 更新：查 GitHub Releases，并在设置页通过插件管理器一键安装新版本
   const updateChecker = new ReleaseChecker({ log })
+  const updateManager = new UpdateManager({
+    checker: updateChecker,
+    getPluginManager: () => pluginManager,
+    stateFile: join(dataDir, 'update-state.json'),
+    log,
+  })
   const tools = createTools({ getConfig, getLibrary, ai, subagents: ctx.subagents, log, localOcr, opdsServer })
-  // 6 个 ebook_* 工具默认对每个 agent 隐藏，输入 /ebook 才放行：不用时不占 schema token
-  const toolGate = new EbookToolGate({ names: tools.map(definition => definition.name), log })
+  // 6 个 ebook_* 工具默认隐藏（设置页可改为默认放行），单个对话用 /ebook 放行
+  const toolGate = new EbookToolGate({
+    names: tools.map(definition => definition.name),
+    defaultEnabled: settings.toolsDefaultEnabled,
+    log,
+  })
 
   ctx.effect(() => {
     const disposers = tools.map(definition => ctx.tools.register(definition))
@@ -220,6 +238,8 @@ export function apply(ctx, config) {
           localOcr,
           opdsServer,
           updateChecker,
+          updateManager,
+          toolGate,
           switchLibrary: dir => {
             current = new Library(dir)
             mkdirSync(current.root, { recursive: true })

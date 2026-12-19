@@ -103,10 +103,18 @@ export function createTools(deps) {
     {
       name: 'ebook_translate',
       description:
-        '把库内一本书整本翻译成目标语言：逐章落盘、可断点续跑（重跑自动跳过已译章节），产出 book.<lang>.md 与 book.<lang>.epub。只翻一两段时不必用它，直接读原文自己译更省。',
+        '把库内一本书整本翻译成目标语言：段落级组批翻译（术语表按命中注入、上文衔接、译后检查、失败拆半重试），'
+        + '段级缓存可断点续跑（重跑自动跳过已译段），自动抽取全书人名/专名术语表（可在 .dsh-ebook/glossary.json 覆盖），'
+        + '产出 book.<lang>.md、book.<lang>.epub 与双语对照的 book.<lang>.bilingual.epub。'
+        + '只翻一两段时不必用它，直接读原文自己译更省。',
       parameters: objectSchema({
         title: { type: 'string', description: '书名，可只给片段' },
         target: { type: 'string', description: '目标语言，默认简体中文' },
+        start: { type: 'number', description: '起始章（1 起），默认 1' },
+        end: { type: 'number', description: '结束章，省略为全书' },
+        force: { type: 'boolean', description: '忽略已有译文缓存重译，默认 false' },
+        bilingual: { type: 'boolean', description: '同时产出双语对照 EPUB（原文+译文逐段交替），默认 true' },
+        concurrency: { type: 'number', description: '同时翻译的章数（1–8），默认 3；本地单并发模型填 1' },
       }, ['title']),
       output: { schema: { type: 'object' }, render: textRender },
       timeoutMs: 3_600_000,
@@ -121,7 +129,15 @@ export function createTools(deps) {
           signal: exec.signal,
         },
         String(args.title),
-        { target: args.target, viaSubagent: cfg().viaSubagent === true },
+        {
+          target: args.target,
+          start: args.start,
+          end: args.end,
+          force: args.force === true,
+          bilingual: args.bilingual !== false,
+          concurrency: args.concurrency,
+          viaSubagent: cfg().viaSubagent === true,
+        },
       ),
     },
 

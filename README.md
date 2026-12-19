@@ -14,13 +14,13 @@
 
 # dsh-ebook
 
-**给人和 AI 读的电子书库**：搜书 → 取书 → OCR → 翻译 → 推送微信读书。
+**给人和 AI 读的电子书库**：搜书 → 取书 → OCR → 翻译 → 推送微信读书 / Readest。
 
 DSH（DeepSeek Harness）插件。EPUB / PDF 解析后产出 Markdown 分章给模型读、EPUB 给人读，前端带一个封面书库；
 扫描件可以走视觉模型，也可以**下载 0.8B 的 Xiaomi-OCR-0 在本地离线识别**。
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.8.1-blue)](https://github.com/KaximWang/dsh-ebook/releases)
+[![Version](https://img.shields.io/badge/version-0.9.0-blue)](https://github.com/KaximWang/dsh-ebook/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#已知限制)
 
 ## 功能
@@ -29,11 +29,11 @@ DSH（DeepSeek Harness）插件。EPUB / PDF 解析后产出 Markdown 分章给�
 | --- | ----------------------------------------------------------------------- |
 | 取书  | LibGen（多镜像池、延迟排序、失败冷却、断点续传、MD5 校验）、Z-Library（eAPI，需账号）、Internet Archive |
 | OCR | 扫描版 PDF 逐页渲染后识别：默认交视觉模型，也可用本地 Xiaomi-OCR-0 离线识别；失败自动回退                  |
-| 翻译  | 逐章翻译、断点续跑、可选子代理模式；OCR / 翻译 / 阅读各配一套模型                                   |
+| 翻译  | 段落级组批（id 回显对齐、失败拆半重试）、术语表按命中注入、上文衔接、译后检查、段级断点续跑；默认同时产出双语对照 EPUB；OCR / 翻译 / 阅读各配一套模型 |
 | 阅读  | `ebook_ask` 只把答案带回主对话（省 token），`ebook_read` 需要逐字原文时用                    |
 | 书库  | 封面（内嵌图 / PDF 首页 / 豆瓣候选）、简介与评分（微信读书优先、豆瓣兜底）、删除、系统程序打开                    |
-| 推送  | 一键推到微信读书书架（COS 三段导入）；**支持多账号**，推送时选账号与版本；扫码登录                            |
-| 更新  | 设置页「关于与更新」查 GitHub Releases，有新版本给提示与发布页入口（不自动安装）                        |
+| 推送  | 一键推到微信读书书架（COS 三段导入）或 Readest 收件箱（官方 Send to Readest）；**支持多账号**，推送时选账号与版本；扫码登录 |
+| 更新  | 设置页「关于与更新」查 GitHub Releases 有没有新版本；发现新版本可一键安装并重载（经 DSH 插件管理器） |
 | 阅读器 | 内置 OPDS 服务：设置里开关、改端口、开局域网、扫二维码；KOReader / 静读天下 / Moon+ 直接拉书 |
 
 ## 安装
@@ -43,7 +43,7 @@ DSH（DeepSeek Harness）插件。EPUB / PDF 解析后产出 Markdown 分章给�
 **从 GitHub Release 安装（推荐）** —— 在 profile 目录（`~/.dsh/profiles/<name>`，Windows 下是 `C:\Users\<你>\.dsh\profiles\desktop`）里：
 
 ```bash
-pnpm add https://github.com/KaximWang/dsh-ebook/releases/download/v0.8.1/dsh-ebook-0.8.1.tgz
+pnpm add https://github.com/KaximWang/dsh-ebook/releases/download/v0.9.0/dsh-ebook-0.9.0.tgz
 ```
 
 再把 `dsh-ebook` 加进同目录 `package.json` 的 `dsh.profile.bundles`：
@@ -70,7 +70,7 @@ pnpm add github:KaximWang/dsh-ebook
 | `ebook_search` 搜书 | 只查书目（首次会拉一次 LibGen 镜像目录，24h 缓存） |
 | `ebook_fetch` 取书 | **这时才下载书籍文件**，并在入库时补一次简介/封面元数据 |
 | 本地 OCR | 只有点「下载模型」才下载 730MB 权重与运行库 |
-| 「检查更新」 | 只有点按钮才请求 GitHub Releases |
+| 「检查更新 / 更新」 | 只有点按钮才请求 GitHub Releases；点「更新到 vX」才会下载发布包 |
 
 ## 六个工具
 
@@ -78,13 +78,18 @@ pnpm add github:KaximWang/dsh-ebook
 | ----------------- | -------------------------------------------------------- |
 | `ebook_search`    | 聚合检索，按可读性排序（epub 优先、重复条目合并、超大合集降权）                       |
 | `ebook_fetch`     | 下载或读本地文件 → 解析 → 补封面简介 → 自动 OCR → 切章 → 生成 EPUB / Markdown |
-| `ebook_translate` | 按章翻译，逐章落盘、可断点续跑                                          |
+| `ebook_translate` | 段落级组批翻译：术语表、上文衔接、译后检查、失败拆半重试、段级续跑；产出单语与双语 EPUB          |
 | `ebook_ask`       | 就一本书提问：本地读章节，交给阅读模型整理，只回答案，原文不进主对话                       |
 | `ebook_read`      | 按章把原文读给模型，带字数预算与 `nextStart`（原文会进主对话，费 token）            |
 | `ebook_library`   | 书架状态：章节数、字数、是否已 OCR / 已翻译、`sourcePath`、OPDS 地址           |
 
 **这 6 个工具默认隐藏**：插件加载后不会把它们塞进每一轮请求，不使用就不花 schema token。
-要用时在输入框里发一条命令（不会发给模型）：
+设置页最上方的「工具调用 → 默认调用电子书工具」控制默认行为：
+
+- **关闭（默认）**：所有对话默认不带这些工具；在某个对话里用 `/ebook` 只给该对话开启，不影响其他对话
+- **开启**：所有对话（包括之后新建的）默认带上工具，模型可直接调用；单个对话仍可用 `/ebook off` 单独关闭
+
+在输入框里发命令（不会发给模型）：
 
 ```
 /ebook          开启电子书工具（当前会话）
@@ -93,7 +98,7 @@ pnpm add github:KaximWang/dsh-ebook
 ```
 
 开启后从**下一条消息**起模型才能看到并调用这些工具；书库面板、设置页、OPDS 不受开关影响。
-状态只保存在本进程、按会话生效：DSH 重启或插件重载后恢复默认隐藏，需要再次输入 `/ebook`。
+手动开关只保存在本进程、按会话生效：DSH 重启或插件重载后恢复「工具调用」开关的默认值。
 关闭状态下模型既看不到这些工具，也无法调用它们（执行期还有一层守卫兜底）。
 
 OPDS 不占工具位：`opds.autoStart: true` 时插件加载即启动，阅读器加地址就能拉书。
@@ -105,7 +110,7 @@ OPDS 不占工具位：`opds.autoStart: true` 时插件加载即启动，阅读�
 入库    ebook_fetch({ md5, source: 'libgen' })        或  ebook_fetch({ path: 'D:/books/x.pdf' })
 提问    ebook_ask({ title: '置身事内', question: '作者怎么解释土地财政？' })
 翻译    ebook_translate({ title: '置身事内', target: 'English' })
-推送    书库详情页 → 推送到微信读书 → 选原书或译本
+推送    书库详情页 → 推送到微信读书 / Readest → 选原书或译本
 ```
 
 `path` 也能接 `ebook_library` 返回的 `sourcePath`，用来对已入库的书重做 OCR：
@@ -162,6 +167,26 @@ llama-server 默认单 slot，所以本地识别是逐页串行（远端视觉�
 实测（Q4_K_M，一页 1000×1300 扫描图）**约 11 秒**，中文整段还原、中英混排也正常。
 识别用的引擎会记在 `meta.json` 的 `ocr.engine`（`local-Xiaomi-OCR-0` / `llm-vision` / `mixed`）。
 
+## 翻译：段落级组批，不整章硬塞
+
+翻译引擎参考了 [bilingual_book_maker](https://github.com/yihong0618/bilingual_book_maker) 的几处做法（实现在 `src/translate.js`）：
+
+| 机制 | 做法 |
+| --- | --- |
+| 段落组批 + id 回显 | 相邻段落按估算 token 预算（约 900）与段数上限（24）打包成一组，输入 `{"paragraphs":[{"id":0,"text":"…"}]}`，要求模型回 `{"paragraphs":[{"id":0,"translation":"…"}]}`。对齐只认 id 不认位置：数量不符、id 重复或缺失、非空原文配空译文都算失败 |
+| 失败拆半，不重问同一批 | 组内校验不过（JSON 解析失败、id 不对齐、译后检查未通过、空回复）就把这组拆成两半重跑，后半组带上半组译文做上文；拆到单段仍不过才改用纯文本提示再试两次，仍失败就只标记这一段，不连累同组其它段 |
+| 备用模型兜底 | 某段在主模型上始终不通过（典型是内容策略拦截，模型只回一句英文拒答）时，改用**会话默认模型**（与翻译模型不同才启用）再试一次；仍不行才标记失败。日志会写明「改用备用模型 …」 |
+| 术语表按命中注入 | `.dsh-ebook/glossary.json`（或 `glossary.txt`，每行 `原文 → 译名 # 备注`）是固定词条；首次翻译还会从正文节选自动抽最多 30 条人名/专名到 `glossary.auto.json`（带目标语言：换语言翻译时自动重抽，旧语言的译名不会被喂给新语言；JSON 顶层也可写 `target` 限定固定表只对某目标语言生效）。每组只把真正命中的词条以 `<glossary>` 块放进提示词；固定词条优先，与自动词条冲突时保留固定译名并写日志 |
+| 上文窗口 | 组与组之间带上一组末尾最多 4 段的原文 + 译文（约 800 字符），只做衔接参考，不累积整本历史 |
+| 译后检查 | 照抄原文、译文长度比例异常、整段仍是源语言文字或大段英文拒答、非中文里混入原文没有的常见英文词（people / somehow / January 这类，括号里保留的原文不算）、复读（8 字以上片段连续重复 4 次）→ 触发拆半/重试 |
+| 段级缓存 | `.dsh-ebook/translated/<目标语言>/.segments/NNNN.json` 按段保存译文（整章 md 在同目录），按目标语言分桶，翻第二种语言不会覆盖第一种的缓存；缓存签名含目标语言、模型、提示词版本与术语表指纹，另记章节正文指纹（重新 OCR / 改正文后旧缓存失效）。重跑只补失败或未译段；读回的旧缓存也会过一遍当前译后检查并复核正文（规则收紧、缓存被拒答污染、正文改动时自动重译）；换模型、改术语表自动失效，`force` 全量重译。旧版的单目录 `translated/.segments` 在签名匹配时自动迁入对应语言的桶 |
+| 双语 EPUB | 默认同时写 `book.<lang>.bilingual.epub`：原文段与译文段逐段交替，带 `src` / `tgt` 样式，与单语译本同封面；双语版只在本机阅读，不作为推送候选 |
+| 推理模型 | 插件内部调用（翻译 / OCR / 阅读）默认选该模型公布的最低推理档（`src/ai.js` 查 `resolveModelInfo`），避免推理模型把 maxTokens 全花在思考上、正文为空 |
+
+并发按「章」计：默认同时翻 3 章（`concurrency` 1–8，工具参数可传，非数字回退默认 3），章内按组顺序带上下文；本地单 slot 模型填 1 最稳。章节进度按段落盘，进程被杀或部分失败后重跑会跳过已经译好的段。只翻指定范围（`start`/`end`）时，范围外已有当前签名有效缓存的章节仍会保留在整本 `book.<lang>.md/.epub` 与双语版里，不会因为补翻几章把整本产物截短。
+
+翻译记录写在 `.dsh-ebook/translation.json`（模型、提示词版本、术语表指纹、每章结果）。子代理模式仍然可用：整章交给独立会话，只额外带上命中本章的术语表，不走段落组批。
+
 ## 读书怎么省 token
 
 `ebook_read` 不调用任何模型，它把章节原文放进工具结果——这些 token 留在主对话里、之后每轮都重发，所以「整本读」很贵。
@@ -189,18 +214,36 @@ DSH 的工具层没有「按工具换模型」的开关，但插件自己调 `ll
 
 Kindle 推送没有实现：生成 `book.epub` 后用邮箱发到你的 `@kindle.com` 地址即可。
 
+## 推到 Readest
+
+书库详情页点「推送到 Readest」，走官方 **Send to Readest** 收件箱（和 Readest 浏览器扩展同一个接口）：
+文件先进入当前 Readest 账号的云端收件箱，之后用同一账号打开 Readest 客户端（桌面 / 手机 / 网页）会自动认领、导入书库并同步到其他设备。
+
+**扫码登录**：设置页「Readest」点「获取登录二维码」，用已登录 Readest 的手机或电脑扫码（或点「打开批准页面」），在 `/link` 页确认即可；书库详情页未登录时也会就地弹出同一个扫码面板。同一个 Readest 账号重复扫码只会更新原账号，支持多账号、切换当前账号、验证登录与删除。
+
+**版本与账号**：有原书和译本时先选版本，再选账号（只有一个版本一个账号时直接推）；译本文件名会带语言。单文件上限 **40 MB**，待处理收件箱上限 50 条。
+
+**和微信读书的区别**：Readest 上传成功后入口任务是「已加入 Readest 收件箱」，真正进入书架要等 Readest 客户端上线后自动导入；如果只有一台设备在用且没有开同步，书也只会在实际导入的那台设备上。推送的标题 / 封面以 Readest 对文件的解析结果为准。
+
+凭据（accessToken / refreshToken）只存本机 `settings.json`（加密），接口不回传 token。
+
 ## 书库界面
 
 侧栏「书库」图标打开封面网格，点书进详情：
 
 - **封面**：EPUB 内嵌图 / PDF 首页提取；提取不到可联网从豆瓣搜候选
 - **简介与评分**：入库时自动补，微信读书优先、豆瓣兜底，缺了可手动重取
-- **操作**：打开文件、推送到微信读书、联网找封面、删除
+- **操作**：打开文件、推送到微信读书、推送到 Readest、联网找封面、删除
 - 顶部显示进行中的后台任务（OCR / 翻译 / 推送），关掉面板再打开也不丢
 
 ## 设置面板
 
 配置界面在**插件页 → 电子书库**的详情里（不占用 DSH 通用设置页）。
+
+**工具调用**
+
+- 最上方的「默认调用电子书工具」开关：默认关闭，避免电子书工具 schema 占用上下文；开启后所有对话默认可用
+- 关闭时可在某个对话里输入 `/ebook` 单独开启，`/ebook off` 关闭，`/ebook status` 查看；不影响其他对话
 
 **下载目录**
 
@@ -226,6 +269,12 @@ Kindle 推送没有实现：生成 `book.epub` 后用邮箱发到你的 `@kindle
 - 每个账号显示 vid 尾部、设备尾号与凭据是否完整，可「设为当前 / 验证 / 删除」；推送时还可以临时选别的账号
 - 凭据只存本机 `settings.json`，接口从不回传 refreshToken；老的单账号配置会自动迁移成一个账号
 
+**Readest**
+
+- 扫码登录（官方设备码 / `/link` 批准），账号信息显示邮箱与是否可用，可「设为当前 / 验证 / 删除」
+- 推送走官方 Send to Readest 收件箱；需要打开 Readest 客户端后才会自动导入，多端同步取决于 Readest 的同步设置
+- 凭据只存本机 `settings.json`，accessToken / refreshToken 均加密，接口不回传
+
 **取书平台账号**
 
 - 只列需要登录的平台（Z-Library）；LibGen 与 Internet Archive 无需账号，照样参与搜索
@@ -243,8 +292,9 @@ Kindle 推送没有实现：生成 `book.epub` 后用邮箱发到你的 `@kindle
 
 **关于与更新**
 
-- 显示当前版本，点「检查更新」才向 GitHub 发一次请求；有新版本时列出发布说明并可打开发布页
-- 只提示不自动安装：升级照旧走 `pnpm add <release tgz>` 或插件管理（本地模型、书库都不受影响）
+- 显示当前版本，点「检查更新」才向 GitHub 发一次请求；发现新版本后显示「更新到 vX」按钮
+- 点更新会下载 GitHub Release 的 tgz，交给 DSH 插件管理器安装并自动重载；安装失败会保留原版本并显示原因
+- 本地 `link:` 安装更新后会改成从发布包加载（来源不再是本地目录）
 - 结果缓存 6 小时；没点按钮就不会联网，失败也不打扰
 
 ## 配置
@@ -283,21 +333,26 @@ Kindle 推送没有实现：生成 `book.epub` 后用邮箱发到你的 `@kindle
   book.md                     给 AI 读（全书）
   book.epub                   仅 PDF 源生成；EPUB 源直接用原文件，不复制一份
   book.zh.md / book.zh.epub   译本（语言后缀随目标语言）
+  book.zh.bilingual.epub      双语对照译本（原文段 + 译文段逐段交替）
   .dsh-ebook/
     meta.json                 书名、作者、简介、评分、OCR 记录、源文件记录
     manifest.json             章节索引
     chapters/0001-*.md        分章正文
-    translated/0001.md        译文缓存
+    translated/<目标语言>/0001.md             整章译文缓存（段落引擎翻完后写出）
+    translated/<目标语言>/.segments/0001.json 段级译文缓存（断点续跑用，含缓存签名与正文指纹）
+    glossary.json | .txt      固定术语表（用户维护，可选；JSON 可带 target 限定目标语言）
+    glossary.auto.json        自动抽取的术语表（首次翻译生成，带 target，可删可改）
+    translation.json          翻译记录（模型、提示词版本、术语表指纹、各章结果）
 ```
 
 `book.epub` 与 `book.<lang>.epub` 都会**内嵌封面**（EPUB3 `cover-image` + EPUB2 `meta name="cover"` + 封面页），
-推到微信读书、用 KOReader 打开时都有封面，不是白板。
+推到微信读书 / Readest、用 KOReader 打开时都有封面，不是白板。
 
 插件自己的数据都在 `$DSH_HOME/dsh-ebook/`：
 
 | 路径                      | 内容                          |
 | ----------------------- | --------------------------- |
-| `settings.json`         | 书库目录、账号、模型、本地 OCR 开关、微信读书凭据 |
+| `settings.json`         | 书库目录、账号、模型、本地 OCR 开关、微信读书与 Readest 凭据 |
 | `cache/`                | 镜像列表缓存                      |
 | `models/xiaomi-ocr-0/`  | 本地 OCR 的 GGUF 权重（按需下载）      |
 | `runtime/llama-b12800/` | llama.cpp CPU 运行库（按需下载）     |
@@ -305,7 +360,7 @@ Kindle 推送没有实现：生成 `book.epub` 后用邮箱发到你的 `@kindle
 ## 本地接口与安全
 
 - 设置与书库接口挂在 `/dsh-ebook/api`，**只接受本机回环或同源请求**；写操作还要求 `x-dsh-ebook: 1` 请求头（浏览器跨站请求带它会触发预检，从而被挡住）
-- 账号密码、cookie、微信读书 refreshToken **加密后**存放在本机 `settings.json`：AES-256-GCM，密钥单独放在同目录 `secrets.key`
+- 账号密码、cookie、微信读书 refreshToken、Readest accessToken / refreshToken **加密后**存放在本机 `settings.json`：AES-256-GCM，密钥单独放在同目录 `secrets.key`
   - Windows 用 DPAPI（当前用户）包一层密钥，换用户 / 换机器解不开；其他系统密钥文件权限为 `0600`
   - `settings.json` 与 `secrets.key` 落盘后收紧权限（Windows：只留当前用户与 SYSTEM）
   - 老版本留下的明文凭据在加载时自动迁移成密文；密钥丢失时不会覆盖原密文，设置页会提示重新填写
@@ -317,11 +372,13 @@ Kindle 推送没有实现：生成 `book.epub` 后用邮箱发到你的 `@kindle
 ## 已知限制
 
 - **本地 OCR 的自动运行库只提供 Windows x64**；macOS / Linux 需要自己装 llama.cpp 并让 `llama-server` 出现在 PATH（没装则自动用视觉模型）
-- **`/ebook` 的开启状态只对当前会话、当前进程有效**；重启 DSH 或重载插件后需要重新输入 `/ebook`
+- **`/ebook` 的单对话开启状态只对当前会话、当前进程有效**；重启 DSH 或重载插件后恢复「工具调用」开关的默认值
+- 一键更新依赖 DSH 插件管理器与 pnpm；更新完成后需要刷新页面（无 HMR 的宿主需重启 DSH）
 - OCR 质量取决于所选模型；认不出的字由模型用 `▢` 占位，失败页码记入 `meta.json`
 - Z-Library 需要账号，额度用完会直接给明确提示
 - mobi / azw3 只登记不解析，要正文请选 epub 或 pdf
 - 直连境外书源通常需要代理
+- Readest 推送是收件箱入队，需要 Readest 客户端上线后才会导入；单文件上限 40 MB
 
 ## 开发
 
@@ -341,6 +398,7 @@ pnpm install
 
 | 版本 | 变化 |
 | --- | --- |
+| 0.9.0 | 翻译引擎重做（借鉴 bilingual_book_maker）：段落组批 + JSON id 回显对齐、失败拆半/单段兜底、主模型拒答时用会话默认模型兜底、术语表按命中注入（自动抽取、可手工覆盖、绑定目标语言）、组间上文窗口、译后检查（照抄/比例/未译/英文拒答/混入英文词/复读）、段级缓存按目标语言分桶并续跑（读回复核、正文指纹、旧单目录缓存自动迁移）、默认产出双语对照 EPUB、`ebook_translate` 支持起止章 / `force` / `bilingual` / `concurrency`，部分范围翻译不再截短整本产物；插件内部调用默认选模型最低推理档；新增「推送到 Readest」（设备码扫码登录、多账号、选版本、自动刷新 token）；设置页新增「工具调用」默认开关（默认关闭，按对话用 `/ebook` 开启）；「检查更新」支持通过 DSH 插件管理器一键安装新版本并重载；修复：提供方流式失败被吞成空输出（现透传错误码并按可重试性/Retry-After 重试）、并发触发更新会重复安装、读取推送文件失败会留下永久 running 任务、非法并发参数静默不翻译、客户端把接口报错当作重载轮询、扫码轮询重叠与取消覆盖已完成会话 |
 | 0.8.1 | 凭据落盘加密（AES-256-GCM，密钥由 DPAPI / 受限文件保护，旧明文自动迁移，文件权限收紧）；电子书工具默认隐藏，输入 `/ebook` 按需启用（`/ebook off` 关闭、`/ebook status` 查看，执行期有守卫） |
 | 0.8.0 | 微信读书多账号（扫码合并 / 手填 / 设为当前 / 验证 / 删除，推送时选账号）；补齐阅读器（OPDS）界面（开关、端口、局域网、二维码）；「检查更新」改为只在点按钮时联网；项目迁到 `KaximWang/dsh-ebook` |
 | 0.7.0 | 新增「检查更新」；修复本地 OCR 冷启动并发回退、localhost 被代理、spawn 异常、下载中删除竞态；本地块不再依赖模型列表；支持 PATH 里的 llama-server；清理死代码与仓库杂物 |
@@ -360,7 +418,7 @@ pnpm install
 | `pdfjs-dist`               | Apache-2.0                | PDF 文本层与页面渲染             |
 | `@napi-rs/canvas`          | MIT                       | 把 PDF 页渲染成图片交给 OCR       |
 | `undici`                   | MIT                       | HTTP 客户端与代理              |
-| `qrcode`                   | MIT                       | 微信读书扫码登录二维码              |
+| `qrcode`                   | MIT                       | 微信读书 / Readest 登录二维码      |
 | `@deepseek-ai/schemastery` | MIT                       | 插件配置校验                   |
 | Xiaomi-OCR-0（模型权重）         | Apache-2.0                | 本地 OCR 识别                |
 | Xiaomi-OCR-0-GGUF（社区转换）    | 随模型 Apache-2.0 / 转换脚本 MIT | 本地 OCR 的 GGUF 权重与 mmproj |

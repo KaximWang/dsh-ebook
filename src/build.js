@@ -164,12 +164,14 @@ export function writeMarkdown(bookDir, book, chapters) {
  * @param {Array<{title:string, text:string}>} chapters 章节。
  * @param {object} [options] 选项。
  * @param {{data:Buffer, mediaType:string, name?:string}} [options.cover] 封面图（只支持 png/jpeg）。
+ * @param {boolean} [options.bilingual] 双语对照版：章节项带 `sourceText` 时原文与译文逐段交替。
  */
 export function writeEpub(outPath, book, chapters, options = {}) {
   const esc = s => String(s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
 
+  const bilingual = options.bilingual === true
   const cover = options.cover && options.cover.data?.length ? options.cover : null
   const coverHref = cover
     ? `images/cover.${cover.mediaType === 'image/png' ? 'png' : 'jpg'}`
@@ -188,21 +190,45 @@ export function writeEpub(outPath, book, chapters, options = {}) {
 h1,h2,h3{font-weight:600;margin:1.2em 0 .6em}
 p{margin:0 0 .8em;text-indent:2em}
 p.noindent{text-indent:0}
-.cover{display:block;margin:0 auto;max-width:100%;height:auto}`,
+.cover{display:block;margin:0 auto;max-width:100%;height:auto}${
+  bilingual
+    ? `\np.src{color:#555;margin:0 0 .15em;text-indent:2em}
+p.tgt{margin:0 0 1.05em;text-indent:2em}
+p.src+p.tgt{border-left:3px solid #b9c7d6;padding-left:.6em}`
+    : ''
+}`,
     },
   ]
   if (cover) files.push({ name: `OEBPS/${coverHref}`, data: cover.data })
 
   const manifestItems = []
   const spineItems = []
+  const renderParagraphs = (text, className) => String(text ?? '')
+    .split(/\n{2,}/)
+    .map(part => part.trim())
+    .filter(Boolean)
+    .map(part => `<p${className ? ` class="${className}"` : ''}>${esc(part).replace(/\n/g, '<br/>')}</p>`)
+    .join('\n')
   chapters.forEach((chapter, index) => {
     const number = String(index + 1).padStart(4, '0')
     const href = `text/ch${number}.xhtml`
-    const paragraphs = chapter.text.split(/\n{2,}/)
-      .map(p => p.trim())
-      .filter(Boolean)
-      .map(p => `<p>${esc(p).replace(/\n/g, '<br/>')}</p>`)
-      .join('\n')
+    let paragraphs
+    const sources = bilingual && typeof chapter.sourceText === 'string'
+      ? chapter.sourceText.split(/\n{2,}/).map(part => part.trim()).filter(Boolean)
+      : []
+    const targets = chapter.text.split(/\n{2,}/).map(part => part.trim()).filter(Boolean)
+    if (bilingual && sources.length > 0 && sources.length === targets.length) {
+      // 双语对照：原文段与译文段一一配对后交替排列
+      paragraphs = sources.map((source, i) => [
+        `<p class="src">${esc(source).replace(/\n/g, '<br/>')}</p>`,
+        `<p class="tgt">${esc(targets[i]).replace(/\n/g, '<br/>')}</p>`,
+      ].join('\n')).join('\n')
+    } else if (bilingual && sources.length > 0) {
+      // 段数对不上（比如标题/空段差异）：退化为先原文后译文，不做错位配对
+      paragraphs = `${renderParagraphs(chapter.sourceText, 'src')}\n${renderParagraphs(chapter.text, 'tgt')}`
+    } else {
+      paragraphs = renderParagraphs(chapter.text, '')
+    }
     const xhtml = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${esc(book.language || 'zh')}">

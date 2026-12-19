@@ -133,7 +133,7 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 在系统浏览器里打开链接（设置页里的发布页入口）。
+     * 在系统浏览器里打开外部链接（例如 Readest 登录批准页）。
      * @param {string} url 地址。
      */
     function openExternal(url) {
@@ -186,6 +186,7 @@ window.__ModuleLoader__.load({
       const [coverCandidates, setCoverCandidates] = React.useState([])
       const [coverVersion, setCoverVersion] = React.useState(0)
       const [showWereadQr, setShowWereadQr] = React.useState(false)
+      const [showReadestQr, setShowReadestQr] = React.useState(false)
       // 推送版本选择：null 表示没有在选，对象形如 { dir, options }
       const [pushOptions, setPushOptions] = React.useState(null)
 
@@ -257,6 +258,7 @@ window.__ModuleLoader__.load({
         // 换书时清掉上一本的面板状态，避免把 A 的候选封面写到 B 上
         setCoverCandidates([])
         setShowWereadQr(false)
+        setShowReadestQr(false)
         setPushOptions(null)
         setNotice('')
         setBusy('detail')
@@ -310,14 +312,16 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * 推送指定版本到微信读书。
+       * 推送指定版本到微信读书 / Readest。
+       * @param {'weread'|'readest'} provider 推送目标。
        * @param {string} dir 书目录名。
        * @param {string} file 版本文件（原书或译本）。
        * @param {string} [accountId] 用哪个账号推，省略用当前账号。
        */
-      const startPush = (dir, file, accountId = '') => act('weread', async () => {
+      const startPush = (provider, dir, file, accountId = '') => act(provider, async () => {
         try {
-          const result = await callApi('/book/push-weread', {
+          const endpoint = provider === 'readest' ? '/book/push-readest' : '/book/push-weread'
+          const result = await callApi(endpoint, {
             method: 'POST',
             body: JSON.stringify({ dir, file, accountId }),
           })
@@ -325,8 +329,12 @@ window.__ModuleLoader__.load({
           watchTask()
           return result
         } catch (e) {
-          // 没配凭据时不报错，就地展开扫码面板
-          if (/凭据|refreshToken|deviceId/i.test(e.message)) {
+          // 没登录时不报错，就地展开扫码面板
+          if (provider === 'readest' && /登录|凭据|扫码|token/i.test(e.message)) {
+            setShowReadestQr(true)
+            return { message: '还没登录 Readest，扫码后即可推送' }
+          }
+          if (provider === 'weread' && /凭据|refreshToken|deviceId/i.test(e.message)) {
             setShowWereadQr(true)
             return { message: '还没登录微信读书，扫码后即可推送' }
           }
@@ -335,16 +343,17 @@ window.__ModuleLoader__.load({
       })
 
       /**
-       * 点「推送到微信读书」：先问后端有哪几个版本可推、有哪些账号可用。
+       * 点「推送到微信读书 / Readest」：先问后端有哪几个版本可推、有哪些账号可用。
        * 只有一个版本且只有一个账号就直接推；否则让用户选账号 / 版本。
+       * @param {'weread'|'readest'} [provider] 推送目标。
        */
-      const openPush = async () => {
+      const openPush = async (provider = 'weread') => {
         if (!current) return
-        setBusy('weread-pick')
+        setBusy(`${provider}-pick`)
         setError('')
         setNotice('')
         try {
-          const result = await callApi(`/book/push-options?dir=${encodeURIComponent(current.dir)}`)
+          const result = await callApi(`/book/push-options?dir=${encodeURIComponent(current.dir)}&provider=${provider}`)
           const options = result.options ?? []
           const accounts = result.accounts ?? []
           const accountId = result.activeId ?? ''
@@ -353,11 +362,11 @@ window.__ModuleLoader__.load({
             return
           }
           if (options.length === 1 && accounts.length <= 1) {
-            await startPush(current.dir, options[0].file, accountId)
+            await startPush(provider, current.dir, options[0].file, accountId)
             return
           }
           // 多版本或多账号：展开面板让用户选
-          setPushOptions({ dir: current.dir, options, accounts, accountId })
+          setPushOptions({ provider, dir: current.dir, options, accounts, accountId })
         } catch (e) {
           setError(e.message)
         } finally {
@@ -527,8 +536,15 @@ window.__ModuleLoader__.load({
                         type: 'button',
                         style: button(),
                         disabled: Boolean(busy),
-                        onClick: openPush,
+                        onClick: () => openPush('weread'),
                       }, busy === 'weread' ? '推送中…' : busy === 'weread-pick' ? '查询版本…' : '推送到微信读书'),
+
+                      h('button', {
+                        type: 'button',
+                        style: button(),
+                        disabled: Boolean(busy),
+                        onClick: () => openPush('readest'),
+                      }, busy === 'readest' ? '推送中…' : busy === 'readest-pick' ? '查询版本…' : '推送到 Readest'),
 
                       current.description && !current.descriptionZh
                         ? h('button', {
@@ -618,7 +634,9 @@ window.__ModuleLoader__.load({
                           pushOptions.accounts.map(account => h('option', {
                             key: account.id,
                             value: account.id,
-                          }, `${account.label}${account.vid ? ` · vid ${account.vid}` : ''}${account.ready ? '' : '（凭据不完整）'}`)),
+                          }, `${account.label}${account.vid ? ` · vid ${account.vid}` : ''}`
+                            + `${pushOptions.provider === 'readest' && account.email && account.email !== account.label ? ` · ${account.email}` : ''}`
+                            + `${account.ready ? '' : pushOptions.provider === 'readest' ? '（未登录）' : '（凭据不完整）'}`)),
                         ),
                       )
                       : null,
@@ -627,7 +645,7 @@ window.__ModuleLoader__.load({
                       key: option.file,
                       type: 'button',
                       disabled: Boolean(busy),
-                      onClick: () => startPush(pushOptions.dir, option.file, pushOptions.accountId),
+                      onClick: () => startPush(pushOptions.provider, pushOptions.dir, option.file, pushOptions.accountId),
                       style: {
                         display: 'flex', alignItems: 'center', gap: 8,
                         padding: '8px 10px', fontFamily: 'inherit', fontSize: 12.5,
@@ -649,7 +667,9 @@ window.__ModuleLoader__.load({
                       h('span', { style: { fontSize: 11, color: C.dim } }, formatBytes(option.bytes)),
                     )),
                     h('div', { style: { fontSize: 11, color: C.dim, lineHeight: 1.6 } },
-                      '译本由 AI 翻译生成，在微信读书里会以「书名（语言）」入库；原书按书名入库。'),
+                      pushOptions.provider === 'readest'
+                        ? '会加入你的 Readest 收件箱（官方 Send to Readest）。打开已登录同一账号的 Readest 后自动导入；单文件上限 40 MB。'
+                        : '译本由 AI 翻译生成，在微信读书里会以「书名（语言）」入库；原书按书名入库。'),
                   )
                   : null,
 
@@ -676,6 +696,33 @@ window.__ModuleLoader__.load({
                         setShowWereadQr(false)
                         setNotice('微信读书已登录，可以再点一次推送')
                         load()
+                      },
+                    }),
+                  )
+                  : null,
+
+                // 未登录 Readest 时直接在这里扫码
+                showReadestQr
+                  ? h('div', {
+                    style: {
+                      display: 'flex', flexDirection: 'column', gap: 8,
+                      border: `1px solid ${C.border}`, borderRadius: 8,
+                      padding: '12px 14px', background: C.layer2,
+                    },
+                  },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                      h('span', { style: { fontSize: 12.5, fontWeight: 600 } }, '先登录 Readest'),
+                      h('span', { style: { flex: 1 } }),
+                      h('button', {
+                        type: 'button',
+                        style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                        onClick: () => setShowReadestQr(false),
+                      }, '收起'),
+                    ),
+                    h(ReadestQrLogin, {
+                      onDone: () => {
+                        setShowReadestQr(false)
+                        setNotice('Readest 已登录，可以再点一次推送')
                       },
                     }),
                   )
@@ -967,7 +1014,10 @@ window.__ModuleLoader__.load({
         if (!qr) return
         let stopped = false
         let failures = 0
+        let inFlight = false
         const timer = setInterval(async () => {
+          if (inFlight) return
+          inFlight = true
           try {
             const result = await callApi(`/weread/qr/status?id=${encodeURIComponent(qr.id)}`)
             if (stopped) return
@@ -983,11 +1033,13 @@ window.__ModuleLoader__.load({
             if (stopped) return
             failures++
             // 会话在后端过期会回 404，这时候再轮询也没意义
-            if (/HTTP 404/.test(e.message) || failures >= 5) {
+            if (e.status === 404 || /HTTP 404/.test(e.message) || failures >= 5) {
               clearInterval(timer)
               setStatus('failed')
               setMessage(e.message || '二维码会话已失效，请重新获取')
             }
+          } finally {
+            inFlight = false
           }
         }, 2000)
         return () => {
@@ -1055,6 +1107,168 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * Readest 设备码登录面板（和官方「Sign in with a QR code」同一条链路）。
+     *
+     * Host 申请登录码并生成二维码，前端只查状态；用户用已登录 Readest 的
+     * 手机 / 电脑扫码，或在浏览器打开批准链接。批准后 Host 保存会话。
+     *
+     * @param {{onDone?:Function, onClose?:Function}} props 参数。
+     */
+    function ReadestQrLogin(props) {
+      const { onDone, onClose } = props ?? {}
+      const [qr, setQr] = React.useState(null)
+      const [status, setStatus] = React.useState('idle')
+      const [message, setMessage] = React.useState('')
+      const [remain, setRemain] = React.useState(0)
+      const [busy, setBusy] = React.useState(false)
+
+      const start = React.useCallback(async () => {
+        setBusy(true)
+        setQr(null)
+        setStatus('loading')
+        setMessage('正在获取登录码…')
+        try {
+          const result = await callApi('/readest/qr/start', { method: 'POST', body: '{}' })
+          setQr({ id: result.id, image: result.image, userCode: result.userCode, url: result.url })
+          setStatus('waiting')
+          setMessage(result.message ?? '用已登录 Readest 的设备扫码')
+          setRemain(result.expiresIn ?? 600)
+        } catch (e) {
+          setStatus('failed')
+          setMessage(e.message)
+        } finally {
+          setBusy(false)
+        }
+      }, [])
+
+      // onDone 常是内联箭头，放进 ref 免得每次渲染都重建轮询定时器
+      const onDoneRef = React.useRef(onDone)
+      React.useEffect(() => { onDoneRef.current = onDone }, [onDone])
+
+      React.useEffect(() => {
+        if (!qr) return
+        let stopped = false
+        let failures = 0
+        let inFlight = false
+        const timer = setInterval(async () => {
+          if (inFlight) return
+          inFlight = true
+          try {
+            const result = await callApi(`/readest/qr/status?id=${encodeURIComponent(qr.id)}`)
+            if (stopped) return
+            failures = 0
+            setStatus(result.status)
+            setMessage(result.message ?? '')
+            setRemain(result.remain ?? 0)
+            if (result.done || ['expired', 'cancelled', 'failed'].includes(result.status)) {
+              clearInterval(timer)
+              if (result.done && onDoneRef.current) onDoneRef.current(result)
+            }
+          } catch (e) {
+            if (stopped) return
+            failures++
+            // 会话在后端过期会回 404，继续轮询没有意义
+            if (e.status === 404 || /HTTP 404/.test(e.message) || failures >= 5) {
+              clearInterval(timer)
+              setStatus('failed')
+              setMessage(e.message || '登录会话已失效，请重新获取')
+            }
+          } finally {
+            inFlight = false
+          }
+        }, 2000)
+        return () => {
+          stopped = true
+          clearInterval(timer)
+          callApi('/readest/qr/cancel', {
+            method: 'POST',
+            body: JSON.stringify({ id: qr.id }),
+          }).catch(() => {})
+        }
+      }, [qr])
+
+      const tone = status === 'done' ? C.ok
+        : ['expired', 'cancelled', 'failed'].includes(status) ? C.err
+          : status === 'waiting' ? C.brand : C.dim
+
+      return h('div', {
+        style: {
+          display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center',
+          padding: 14, border: `1px solid ${C.border}`, borderRadius: 8, background: C.layer2,
+        },
+      },
+        qr
+          ? h('img', {
+            src: qr.image,
+            alt: 'Readest 登录二维码',
+            style: {
+              width: 200, height: 200, display: 'block',
+              borderRadius: 6, background: '#fff', padding: 6, boxSizing: 'content-box',
+            },
+          })
+          : h('div', {
+            style: {
+              width: 200, height: 200, display: 'flex', alignItems: 'center',
+              justifyContent: 'center', fontSize: 12, color: C.dim,
+              border: `1px dashed ${C.border}`, borderRadius: 6, textAlign: 'center', padding: 10,
+              boxSizing: 'border-box',
+            },
+          }, status === 'loading' ? '获取中…' : '点下面获取登录二维码'),
+
+        qr
+          ? h('div', {
+            style: {
+              fontSize: 14, fontWeight: 600, letterSpacing: 1, color: C.text,
+              fontFamily: 'ui-monospace, monospace', userSelect: 'all',
+            },
+          }, `验证码：${qr.userCode}`)
+          : null,
+
+        h('div', { style: { fontSize: 12.5, color: tone, textAlign: 'center', lineHeight: 1.6 } }, message || ' '),
+
+        qr && remain > 0 && status !== 'done'
+          ? h('div', { style: { fontSize: 11, color: C.dim } }, `剩余 ${Math.floor(remain / 60)}:${String(remain % 60).padStart(2, '0')}`)
+          : null,
+
+        qr && qr.url
+          ? h('button', {
+            type: 'button',
+            style: { ...button(), padding: '4px 10px', fontSize: 11.5 },
+            onClick: () => openExternal(qr.url),
+          }, '打开批准页面')
+          : null,
+
+        h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' } },
+          status === 'done'
+            ? h('span', { style: { fontSize: 12.5, color: C.ok } }, '✓ 已登录，凭据已保存')
+            : h('button', {
+              type: 'button',
+              style: button(qr ? undefined : 'primary'),
+              disabled: busy,
+              onClick: start,
+            }, busy ? '获取中…' : (qr ? '换一张' : '获取登录二维码')),
+
+          status === 'done'
+            ? h('button', {
+              type: 'button',
+              style: button(),
+              disabled: busy,
+              onClick: start,
+            }, '登录其他账号')
+            : null,
+
+          onClose
+            ? h('button', { type: 'button', style: button(), onClick: onClose }, '关闭')
+            : null,
+        ),
+
+        h('div', { style: { fontSize: 11, color: C.dim, lineHeight: 1.7, textAlign: 'center' } },
+          '用已登录 Readest 的手机或电脑扫码；也可以在已登录 Readest 的浏览器里打开批准页面，'
+          + '确认后自动登录。二维码 10 分钟内有效。'),
+      )
+    }
+
     /** @param {string} text 状态文字。 @returns {string} 颜色。 */
     function statusColor(status) {
       if (status === 'ok') return C.ok
@@ -1093,13 +1307,17 @@ window.__ModuleLoader__.load({
       const data = await response.json().catch(() => ({}))
       if (!response.ok) {
         // 后端有的接口用 message 而不是 error，两个都要认，否则真实原因会被吞掉
-        throw new Error(data.error || data.message || `请求失败（HTTP ${response.status}）`)
+        const error = new Error(data.error || data.message || `请求失败（HTTP ${response.status}）`)
+        // 带上 HTTP 状态：调用方要区分「接口立即报错」和「自更新重载导致连接断开」
+        error.status = response.status
+        error.fromResponse = true
+        throw error
       }
       return data
     }
 
     /** 图书任务类型到中文标签。 */
-    const TASK_LABELS = { ocr: 'OCR', translate: '翻译', weread: '推送' }
+    const TASK_LABELS = { ocr: 'OCR', translate: '翻译', weread: '推送', readest: '推送' }
 
     /**
      * 取任务标签。
@@ -1177,6 +1395,7 @@ window.__ModuleLoader__.load({
       // 检查更新
       const [updateInfo, setUpdateInfo] = useState(null)
       const [updateBusy, setUpdateBusy] = useState(false)
+      const [updateApplying, setUpdateApplying] = useState(false)
       // 阅读器（OPDS）
       const [opdsInfo, setOpdsInfo] = useState(null)
       const [opdsPort, setOpdsPort] = useState('')
@@ -1187,6 +1406,7 @@ window.__ModuleLoader__.load({
       const [wereadDraft, setWereadDraft] = useState({ label: '', vid: '', refreshToken: '', deviceId: '' })
       const [showWereadForm, setShowWereadForm] = useState(false)
       const [confirmRemoveWeread, setConfirmRemoveWeread] = useState('')
+      const [confirmRemoveReadest, setConfirmRemoveReadest] = useState('')
 
       const refresh = useCallback(async () => {
         try {
@@ -1338,6 +1558,74 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /** 切换电子书工具默认是否进入对话。 */
+      const setToolsDefault = enabled => run('tools-default', async () => callApi('/tools-default', {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }))
+
+      /** 更新后插件会重载，原请求可能断开；轮询版本接口确认结果。 */
+      const waitForUpdateResult = async (previousVersion, targetVersion) => {
+        const deadline = Date.now() + 90_000
+        let lastInfo = null
+        while (Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 1500))
+          try {
+            const info = await callApi('/update')
+            lastInfo = info
+            if (info.lastUpdate?.status === 'failed') {
+              return { ok: false, message: info.lastUpdate.message || '更新失败', info }
+            }
+            if (info.lastUpdate?.status === 'done'
+              || (info.current && previousVersion && info.current !== previousVersion)) {
+              return {
+                ok: true,
+                message: info.lastUpdate?.message || `已更新到 v${targetVersion}，刷新页面后使用新版本`,
+                info,
+              }
+            }
+          } catch { /* 插件重载期间接口会短暂不可用 */ }
+        }
+        return { ok: false, message: '更新结果未确认，请查看插件管理页；若页面仍是旧版，刷新后再试', info: lastInfo }
+      }
+
+      /** 从 GitHub Release 安装新版本。 */
+      const applyUpdate = async () => {
+        const targetVersion = updateInfo?.latest || ''
+        const previousVersion = state.version || updateInfo?.current || ''
+        if (!targetVersion || updateApplying) return
+        setUpdateApplying(true)
+        setError('')
+        setNotice('')
+        try {
+          const result = await callApi('/update/apply', { method: 'POST', body: '{}' })
+          if (result.lastUpdate) setUpdateInfo(prev => ({ ...(prev ?? {}), lastUpdate: result.lastUpdate }))
+          if (!result.ok) {
+            setError(result.message || '更新没有开始')
+            return
+          }
+          setNotice(result.message || `已更新到 v${targetVersion}`)
+          setUpdateInfo(prev => ({ ...(prev ?? {}), hasUpdate: false, current: targetVersion, latest: targetVersion }))
+        } catch (e) {
+          // 后端明确回了错误（如 503 没有插件管理器）：直接报，不用傻等重载
+          if (e?.fromResponse) {
+            setError(e.message || '更新没有开始')
+            return
+          }
+          // 自更新会重载插件，请求可能被断开；改成轮询版本状态确认结果
+          const outcome = await waitForUpdateResult(previousVersion, targetVersion)
+          if (outcome.info) setUpdateInfo(outcome.info)
+          if (outcome.ok) {
+            setUpdateInfo(prev => ({ ...(prev ?? {}), hasUpdate: false, current: targetVersion, latest: targetVersion }))
+            setNotice(outcome.message)
+          } else {
+            setError(outcome.message)
+          }
+        } finally {
+          setUpdateApplying(false)
+        }
+      }
+
       /** 本地 OCR 开关。 */
       const toggleLocalOcr = enabled => run('local-toggle', async () => {
         const result = await callApi('/ocr/local', {
@@ -1427,6 +1715,25 @@ window.__ModuleLoader__.load({
       const removeWeread = id => run(`weread-remove-${id}`, async () => {
         const result = await callApi(`/weread/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' })
         setConfirmRemoveWeread('')
+        return result
+      })
+
+      /** 把某个 Readest 账号设为当前推送账号。 */
+      const activateReadest = id => run(`readest-active-${id}`, async () => callApi(`/readest/accounts/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ active: true }),
+      }))
+
+      /** 验证某个 Readest 账号的登录态（读一次收件箱，必要时刷新 token）。 */
+      const verifyReadest = id => run(`readest-verify-${id}`, async () => {
+        const result = await callApi(`/readest/accounts/${encodeURIComponent(id)}/check`, { method: 'POST', body: '{}' })
+        return { message: result.message, ok: true }
+      })
+
+      /** 删除某个 Readest 账号。 */
+      const removeReadest = id => run(`readest-remove-${id}`, async () => {
+        const result = await callApi(`/readest/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' })
+        setConfirmRemoveReadest('')
         return result
       })
 
@@ -1722,7 +2029,7 @@ window.__ModuleLoader__.load({
             color: state.secrets.error ? C.err : C.dim,
           },
         }, state.secrets.error
-          || `settings.json 里的密码 / Cookie / refreshToken 均以 AES-256-GCM 加密保存；密钥保护：${secretsProtectionLabel(state.secrets.protection)}。`)
+          || `settings.json 里的密码 / Cookie / 登录 token 均以 AES-256-GCM 加密保存；密钥保护：${secretsProtectionLabel(state.secrets.protection)}。`)
         : null
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, color: C.text } },
@@ -1757,6 +2064,34 @@ window.__ModuleLoader__.load({
           ? h('div', { style: { fontSize: 10.5, color: C.dim, opacity: 0.7 } },
             `界面构建：${new Date(state.uiBuild).toLocaleString('zh-CN')}`)
           : null,
+
+        h(Section, {
+          title: '工具调用',
+          subtitle: '电子书工具（ebook_search / ebook_fetch / ebook_translate / ebook_ask / ebook_read / ebook_library）的 schema 会进入模型上下文，默认关闭以省 token。',
+        },
+          h('label', {
+            style: {
+              display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+              fontSize: 12.5, color: C.text, cursor: 'pointer',
+            },
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: state.toolsDefaultEnabled === true,
+              disabled: Boolean(busy),
+              onChange: e => setToolsDefault(e.target.checked),
+              style: { cursor: 'pointer' },
+            }),
+            '默认调用电子书工具',
+            state.toolsDefaultEnabled === true
+              ? h('span', { style: { fontSize: 11, color: C.ok } }, '已开启')
+              : h('span', { style: { fontSize: 11, color: C.dim } }, '已关闭（默认）'),
+          ),
+          h('div', { style: { fontSize: 11.5, color: C.dim, lineHeight: 1.6 } },
+            state.toolsDefaultEnabled === true
+              ? '已开启：所有对话默认带上电子书工具，模型可直接调用；单个对话里仍可用 /ebook off 关闭。'
+              : '已关闭：默认不调用以省 token；在某个对话里输入 /ebook 可只在该对话开启，不影响其他对话。'),
+        ),
 
         h(Section, {
           title: '下载目录',
@@ -2245,6 +2580,88 @@ window.__ModuleLoader__.load({
         ),
 
         h(Section, {
+          title: 'Readest',
+          subtitle: '扫码登录 Readest 账号；推送走官方 Send to Readest 收件箱。可以放多个账号，推送时选一个用。',
+        },
+          (state.readestAccounts ?? []).length
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              state.readestAccounts.map(account => h('div', {
+                key: account.id,
+                style: {
+                  border: `1px solid ${account.active ? C.brand : C.border}`,
+                  borderRadius: 8, padding: '8px 10px', background: C.layer2,
+                  display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                },
+              },
+                h('span', { style: { fontSize: 12.5, fontWeight: account.active ? 600 : 400 } }, account.label),
+                account.active
+                  ? h('span', {
+                    style: {
+                      fontSize: 10.5, padding: '1px 6px', borderRadius: 999,
+                      border: `1px solid ${C.brand}`, color: C.brand,
+                    },
+                  }, '当前')
+                  : null,
+                account.email && account.email !== account.label
+                  ? h('span', { style: { fontSize: 11, color: C.dim } }, account.email)
+                  : null,
+                account.ready
+                  ? h('span', { style: { fontSize: 11, color: C.ok } }, '凭据完整')
+                  : h('span', { style: { fontSize: 11, color: C.warn } }, '需要重新登录'),
+                h('span', { style: { flex: 1 } }),
+
+                account.active
+                  ? null
+                  : h('button', {
+                    type: 'button',
+                    style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                    disabled: Boolean(busy),
+                    onClick: () => activateReadest(account.id),
+                  }, busy === `readest-active-${account.id}` ? '切换中…' : '设为当前'),
+
+                h('button', {
+                  type: 'button',
+                  style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                  disabled: Boolean(busy),
+                  onClick: () => verifyReadest(account.id),
+                }, busy === `readest-verify-${account.id}` ? '验证中…' : '验证'),
+
+                confirmRemoveReadest === account.id
+                  ? h('span', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { style: { fontSize: 11.5, color: C.err } }, '确认删除？'),
+                    h('button', {
+                      type: 'button',
+                      style: { ...button('primary'), padding: '2px 8px', fontSize: 11.5, borderColor: C.err, color: C.err },
+                      disabled: Boolean(busy),
+                      onClick: () => removeReadest(account.id),
+                    }, busy === `readest-remove-${account.id}` ? '删除中…' : '确认'),
+                    h('button', {
+                      type: 'button',
+                      style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                      onClick: () => setConfirmRemoveReadest(''),
+                    }, '取消'),
+                  )
+                  : h('button', {
+                    type: 'button',
+                    style: { ...button(), padding: '2px 8px', fontSize: 11.5 },
+                    disabled: Boolean(busy),
+                    onClick: () => setConfirmRemoveReadest(account.id),
+                  }, '删除'),
+              ))
+            )
+            : h('div', { style: { fontSize: 12, color: C.dim } }, '还没有登录 Readest。下面获取二维码并用已登录 Readest 的设备批准即可。'),
+
+          h(ReadestQrLogin, {
+            onDone: () => refresh(),
+          }),
+
+          h('div', { style: { fontSize: 11, color: C.dim, lineHeight: 1.7 } },
+            '同一个 Readest 账号重复扫码只会更新原账号。文件推送后先进入官方收件箱（单文件上限 40 MB），'
+            + '用同一账号打开 Readest 客户端会自动导入并同步；凭据只存本机 settings.json（加密存储），接口不回传 token。'),
+          secretsHint,
+        ),
+
+        h(Section, {
           title: '书源可达性',
           subtitle: '检测各书源的实际接口，而不是首页——首页能开但搜索被挡是常见情况。'
             + '直连不通的源需要代理。',
@@ -2402,7 +2819,7 @@ window.__ModuleLoader__.load({
 
         h(Section, {
           title: '关于与更新',
-          subtitle: '只查 GitHub Releases 有没有新版本，不会自动安装；升级用 pnpm 或插件管理完成。',
+          subtitle: '检查 GitHub Releases 有没有新版本；发现新版本后可直接从发布包更新（通过 DSH 插件管理器安装并重载）。',
         },
           h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 12.5 } },
             h('span', null, `当前版本 v${state.version || '?'}`),
@@ -2415,7 +2832,7 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               style: button('primary'),
-              disabled: updateBusy,
+              disabled: updateBusy || updateApplying,
               onClick: checkUpdate,
             }, updateBusy ? '检查中…' : '检查更新'),
           ),
@@ -2423,28 +2840,35 @@ window.__ModuleLoader__.load({
           updateInfo?.hasUpdate
             ? h('div', {
               style: {
-                border: `1px solid ${C.border}`, borderRadius: 8, padding: '10px 12px',
+                border: `1px solid ${C.brand}`, borderRadius: 8, padding: '10px 12px',
                 background: C.layer2, display: 'flex', flexDirection: 'column', gap: 8,
               },
             },
-              h('div', { style: { fontSize: 12, color: C.text } },
-                `v${updateInfo.latest}${updateInfo.publishedAt ? ` · ${new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN')}` : ''}`),
-              updateInfo.notes
-                ? h('div', {
-                  style: {
-                    fontSize: 11.5, color: C.dim, lineHeight: 1.6,
-                    whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto',
-                  },
-                }, updateInfo.notes)
-                : null,
-              h('div', null,
+              h('div', { style: { fontSize: 12.5, color: C.text, fontWeight: 600 } }, `可更新到 v${updateInfo.latest}`),
+              h('div', { style: { fontSize: 11.5, color: C.dim, lineHeight: 1.6 } },
+                '会从 GitHub Release 下载 tgz 并交给插件管理器安装，安装完成后插件自动重载；'
+                + '当前是本地 link 安装时，来源会改成发布包。'),
+              h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                 h('button', {
                   type: 'button',
-                  style: button(),
-                  onClick: () => openExternal(updateInfo.url || updateInfo.releasesUrl),
-                }, '打开发布页'),
+                  style: button('primary'),
+                  disabled: updateBusy || updateApplying,
+                  onClick: applyUpdate,
+                }, updateApplying ? '更新中…' : `更新到 v${updateInfo.latest}`),
+                updateApplying
+                  ? h('span', { style: { fontSize: 11.5, color: C.dim } }, '正在下载并安装，插件重载时页面可能短暂断连…')
+                  : null,
               ),
             )
+            : null,
+
+          updateInfo?.lastUpdate?.message
+            ? h('div', {
+              style: {
+                fontSize: 11.5, lineHeight: 1.6,
+                color: updateInfo.lastUpdate.status === 'failed' ? C.err : C.dim,
+              },
+            }, `最近一次更新：${updateInfo.lastUpdate.message}`)
             : null,
 
           updateInfo?.error
@@ -2453,8 +2877,7 @@ window.__ModuleLoader__.load({
             : null,
 
           h('div', { style: { fontSize: 11.5, color: C.dim, lineHeight: 1.6 } },
-            '升级：在 profile 目录执行 pnpm add <release 里的 tgz>，或在插件管理里安装新版；'
-            + '本地模型与书库不会因为升级被清掉。'),
+            '检查只读取版本号；更新按钮在发现新版本后出现。更新完成后刷新页面即可使用新版本。'),
         ),
       )
     }

@@ -1,5 +1,5 @@
 /** 处理管线：下载 → 解析 → OCR → 切章 → 产出 EPUB/Markdown → 元数据。 */
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync, mkdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { loadImage, createCanvas } from '@napi-rs/canvas'
@@ -8,6 +8,19 @@ import { extractEpub, isEpub, extractCover } from './extract/epub.js'
 import { openPdf, extractText, detectScanned, renderPages, parsePageSpec } from './extract/pdf.js'
 import { splitChapters, writeMarkdown, writeEpub, stats } from './build.js'
 import { ocrPage, translateText } from './ai.js'
+import {
+  loadGlossaryFiles,
+  extractGlossary,
+  translationSignature,
+  translateChapterDirect,
+  segmentCachePath,
+  translationCacheDir,
+  textFingerprint,
+  parseBlocks,
+  writeJsonAtomic,
+  DEFAULT_STYLE,
+  TRANSLATION_PROMPT_VERSION,
+} from './translate.js'
 import { safeFilename } from './http.js'
 import { lookupBookInfo } from './bookinfo.js'
 /** OCR 并发页数。pdfjs 渲染与本地识别都能并行，但不宜过高挤占内存。 */
@@ -543,11 +556,12 @@ function stripChapterHeading(text) {
  * @param {string} params.text 原文。
  * @param {string} params.title 章节标题。
  * @param {string} params.target 目标语言。
+ * @param {string} [params.glossaryBlock] 命中本段的术语表提示块。
  * @param {AbortSignal} [params.signal] 取消信号。
  * @returns {Promise<string>} 译文。
  */
 async function translateChapterViaSubagent(params) {
-  const { subagents, agent, text, title, target, signal } = params
+  const { subagents, agent, text, title, target, signal, glossaryBlock = '' } = params
   const prompt = [
     `把下面这一章翻译成${target}。`,
     '要求：',
@@ -555,6 +569,7 @@ async function translateChapterViaSubagent(params) {
     '2. 不要调用任何工具，也不要读取文件——原文已经完整给在下面。',
     '3. 保持原有段落划分，术语前后一致。',
     '',
+    ...(glossaryBlock ? [glossaryBlock, ''] : []),
     `章节标题：${title}`,
     '',
     '原文：',
@@ -587,10 +602,119 @@ async function translateChapterViaSubagent(params) {
 }
 
 /**
+ * 收集自动抽取术语表用的正文节选（从前往后取到上限为止）。
+ * @param {string} dir 书目录。
+ * @param {object} manifest 章节索引。
+ * @param {number} [limit] 字符上限。
+ * @returns {string}
+ */
+function sampleBookText(dir, manifest, limit = 6000) {
+  const pieces = []
+  let used = 0
+  for (const entry of manifest.chapters ?? []) {
+    if (used >= limit) break
+    const path = join(dir, entry.file)
+    if (!existsSync(path)) continue
+    const text = stripChapterHeading(readFileSync(path, 'utf8'))
+    pieces.push(text)
+    used += text.length
+  }
+  return pieces.join('\n\n').slice(0, limit)
+}
+
+/**
+ * 读自动术语表文件里记录的目标语言；文件缺字段或损坏返回空串。
+ * @param {string} path 文件路径。
+ * @returns {string}
+ */
+function autoGlossaryTarget(path) {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    return typeof parsed?.target === 'string' ? parsed.target.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 旧版所有语言共用一个 `.dsh-ebook/translated/` 目录：如果里面的段级缓存签名与当前目标一致，
+ * 就把它们迁进按语言分的桶（`translated/<目标语言>/`），避免这次运行白重译、或把旧语言缓存覆盖掉。
+ * @param {string} dataDir `.dsh-ebook` 目录。
+ * @param {string} outDir 当前目标语言的缓存目录。
+ * @param {string} signature 当前翻译签名。
+ * @returns {number} 迁移的匹配章节缓存数（0 表示没迁）。
+ */
+function migrateLegacyCaches(dataDir, outDir, signature) {
+  const legacyRoot = join(dataDir, 'translated')
+  const legacySegments = join(legacyRoot, '.segments')
+  const bucketSegments = join(outDir, '.segments')
+  if (!existsSync(legacySegments) || existsSync(bucketSegments)) return 0
+  let matched = 0
+  for (const name of readdirSync(legacySegments)) {
+    if (!name.endsWith('.json')) continue
+    try {
+      const cache = JSON.parse(readFileSync(join(legacySegments, name), 'utf8'))
+      if (cache?.signature === signature) matched++
+    } catch { /* 损坏的缓存不参与判断 */ }
+  }
+  if (matched === 0) return 0
+  mkdirSync(outDir, { recursive: true })
+  renameSync(legacySegments, bucketSegments)
+  for (const name of readdirSync(legacyRoot)) {
+    if (/^\d{4}\.md$/.test(name)) renameSync(join(legacyRoot, name), join(outDir, name))
+  }
+  return matched
+}
+
+/**
+ * 章节是否已有一份与当前签名匹配、覆盖全部可译段、且正文未变的段级缓存（用于跨范围拼整本译本）。
+ * @param {string} dir 书目录。
+ * @param {string} outDir 译本缓存目录。
+ * @param {number} index 章序号（1 起）。
+ * @param {object} entry 章索引项。
+ * @param {string} signature 当前翻译签名。
+ * @returns {boolean}
+ */
+function chapterReadyForBook(dir, outDir, index, entry, signature) {
+  const mdPath = join(outDir, `${String(index).padStart(4, '0')}.md`)
+  const cachePath = segmentCachePath(outDir, index)
+  if (!existsSync(mdPath) || !existsSync(cachePath)) return false
+  try {
+    const cache = JSON.parse(readFileSync(cachePath, 'utf8'))
+    if (!cache || cache.signature !== signature || !cache.blocks || typeof cache.blocks !== 'object') return false
+    const sourcePath = join(dir, entry.file)
+    if (!existsSync(sourcePath)) return false
+    const text = stripChapterHeading(readFileSync(sourcePath, 'utf8'))
+    if (cache.sourceHash && cache.sourceHash !== textFingerprint(text)) return false
+    for (const block of parseBlocks(text)) {
+      if (!block.translatable) continue
+      const translated = cache.blocks[block.id]
+      if (typeof translated !== 'string' || !translated.trim()) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * 翻译整本或指定章节。
+ *
+ * 直连模式走段落级引擎（`src/translate.js`）：术语表按需注入、段落组批 + id 回显对齐、
+ * 组间上文窗口、译后检查、失败拆半重试、段级缓存续跑；子代理模式保持整章独立会话，
+ * 只额外把命中本章的术语表带进提示词。
+ *
  * @param {object} deps 依赖。
  * @param {string} name 书名。
  * @param {object} [options] 选项。
+ * @param {string} [options.target] 目标语言，默认简体中文。
+ * @param {number} [options.start] 起始章（1 起）。
+ * @param {number} [options.end] 结束章。
+ * @param {boolean} [options.force] 忽略已有缓存重译。
+ * @param {boolean} [options.bilingual] 是否额外产出双语对照 EPUB，默认 true。
+ * @param {boolean} [options.autoGlossary] 是否自动抽取术语表，默认 true。
+ * @param {boolean} [options.viaSubagent] 是否交给子代理整章翻译。
+ * @param {number} [options.concurrency] 直连模式的章节并发数，默认 3。
  * @returns {Promise<object>}
  */
 export async function translateBook(deps, name, options = {}) {
@@ -601,9 +725,17 @@ export async function translateBook(deps, name, options = {}) {
   const manifest = library.readManifest(dir)
   if (!manifest) throw new Error(`《${name}》还没有整理过`)
 
-  const target = options.target ?? '简体中文'
-  const from = Math.max(1, options.start ?? 1)
-  const to = Math.min(manifest.chapters.length, options.end ?? manifest.chapters.length)
+  const target = typeof options.target === 'string' && options.target.trim() ? options.target.trim() : '简体中文'
+  const chapterCount = manifest.chapters.length
+  const rawStart = Number(options.start)
+  const rawEnd = Number(options.end)
+  const from = Math.max(1, Number.isFinite(rawStart) ? Math.trunc(rawStart) : 1)
+  const to = Math.min(chapterCount, Number.isFinite(rawEnd) ? Math.trunc(rawEnd) : chapterCount)
+  const force = options.force === true
+  const bilingual = options.bilingual !== false
+  const dataDir = library.dataDir(dir)
+  const outDir = translationCacheDir(dataDir, target)
+  mkdirSync(outDir, { recursive: true })
 
   // 子代理模式需要服务与发起方都在；缺任何一个就自动退回直接调用
   const wantSubagent = options.viaSubagent === true
@@ -615,81 +747,291 @@ export async function translateBook(deps, name, options = {}) {
     log('翻译将通过子代理执行，主会话不参与正文')
   }
 
-  const outDir = join(library.dataDir(dir), 'translated')
-  mkdirSync(outDir, { recursive: true })
-
-  const records = []
-  for (let i = from; i <= to; i++) {
-    if (signal?.aborted) throw signal.reason ?? new Error('已取消')
-    const entry = manifest.chapters[i - 1]
-    if (!entry) continue
-    const sourcePath = join(dir, entry.file)
-    if (!existsSync(sourcePath)) continue
-    const cachePath = join(outDir, `${String(i).padStart(4, '0')}.md`)
-    if (existsSync(cachePath) && !options.force) {
-      records.push({ index: i, cached: true })
-      continue
-    }
-    // 分章文件第一行是 `## 标题`，翻译时要去掉，否则译文里会重复一次标题
-    const text = stripChapterHeading(readFileSync(sourcePath, 'utf8'))
-    log(`翻译第 ${i}/${to} 章：${entry.title}${useSubagent ? '（子代理）' : ''}`)
+  // 直接调用先把模型路由解析出来：缺模型时尽早报错，同时记入缓存签名
+  let routeInfo = { provider: '', model: '' }
+  if (!useSubagent) {
+    routeInfo = typeof ai.route === 'function' ? ai.route('translate') : routeInfo
+  }
+  // 备用模型 = 会话默认模型（和翻译模型不同才启用）：只在某段在主模型上始终不通过（例如被内容策略拦下）时兜底
+  let fallbackRoute = null
+  if (!useSubagent && typeof ai.defaultRoute === 'function') {
     try {
-      let translated
-      if (useSubagent) {
+      const selected = ai.defaultRoute()
+      if (selected?.provider && selected?.model
+        && (selected.provider !== routeInfo.provider || selected.model !== routeInfo.model)) {
+        fallbackRoute = selected
+      }
+    } catch { /* 没有会话默认模型就不兜底 */ }
+  }
+
+  // 术语表：用户固定文件（glossary.json / glossary.txt）优先，自动抽取的单独存 glossary.auto.json（绑定目标语言）
+  let glossaryInfo = loadGlossaryFiles(dir, target)
+  if (glossaryInfo.errors.length > 0) log(`术语表有 ${glossaryInfo.errors.length} 处格式问题（已忽略）`)
+  for (const conflict of glossaryInfo.conflicts.slice(0, 5)) {
+    log(`术语冲突：${conflict.term} → 保留「${conflict.kept}」，忽略自动抽取的「${conflict.dropped}」`)
+  }
+  if (!useSubagent && options.autoGlossary !== false) {
+    const autoPath = join(dataDir, 'glossary.auto.json')
+    const hasAuto = existsSync(autoPath)
+    const recordedTarget = hasAuto ? autoGlossaryTarget(autoPath) : ''
+    // 没抽过，或抽的是另一种目标语言（比如先翻了中文又改翻英文）：重抽并覆盖
+    const staleAuto = hasAuto && Boolean(recordedTarget) && recordedTarget !== target
+    if (!hasAuto || staleAuto) {
+      const sample = sampleBookText(dir, manifest)
+      if (sample) {
+        try {
+          log('自动抽取术语表（人名/地名/专名）…')
+          const picked = await extractGlossary(ai, {
+            title: manifest.title, creator: manifest.creator ?? '', target, sampleText: sample, signal, log,
+          })
+          if (picked.size > 0 || staleAuto) {
+            writeJsonAtomic(autoPath, {
+              generatedAt: new Date().toISOString(), target, model: routeInfo.model, ...picked.toJSON(),
+            })
+            log(picked.size > 0
+              ? `自动术语表：抽取 ${picked.size} 条，后续按命中注入`
+              : '自动术语表：没有抽到词条，继续')
+          } else {
+            log('自动术语表：没有抽到词条，继续')
+          }
+          glossaryInfo = loadGlossaryFiles(dir, target)
+        } catch (error) {
+          if (signal?.aborted) throw signal.reason ?? error
+          log(`自动术语表抽取失败（${String(error.message).slice(0, 80)}），本次不用自动术语表`)
+        }
+      }
+    } else if (glossaryInfo.autoCount > 0) {
+      log(`术语表：固定 ${glossaryInfo.pinnedCount} 条 + 自动 ${glossaryInfo.autoCount} 条（按命中注入）`)
+    }
+  }
+
+  const signature = translationSignature({
+    target,
+    provider: routeInfo.provider,
+    model: routeInfo.model,
+    glossaryHash: glossaryInfo.glossary.hash,
+    promptVersion: TRANSLATION_PROMPT_VERSION,
+    style: DEFAULT_STYLE,
+  })
+  if (!useSubagent) {
+    const migrated = migrateLegacyCaches(dataDir, outDir, signature)
+    if (migrated > 0) log(`已把旧版单目录译本缓存迁到按目标语言分目录（${migrated} 章）`)
+  }
+
+  /** @type {Array<object|null>} */
+  const chapterResults = new Array(manifest.chapters.length).fill(null)
+  const jobs = []
+  for (let i = from; i <= to; i++) {
+    if (manifest.chapters[i - 1]) jobs.push({ index: i, entry: manifest.chapters[i - 1] })
+  }
+
+  if (useSubagent) {
+    for (const job of jobs) {
+      if (signal?.aborted) throw signal.reason ?? new Error('已取消')
+      const { index, entry } = job
+      const cachePath = join(outDir, `${String(index).padStart(4, '0')}.md`)
+      if (existsSync(cachePath) && !force) {
+        chapterResults[index - 1] = { index, ok: true, cached: true, total: 1, translated: 0, fromCache: 1, failed: [] }
+        continue
+      }
+      const sourcePath = join(dir, entry.file)
+      if (!existsSync(sourcePath)) continue
+      // 分章文件第一行是 `## 标题`，翻译时要去掉，否则译文里会重复一次标题
+      const text = stripChapterHeading(readFileSync(sourcePath, 'utf8'))
+      log(`翻译第 ${index}/${to} 章：${entry.title}（子代理）`)
+      try {
+        let translated
         try {
           translated = await translateChapterViaSubagent({
             subagents, agent, text, title: entry.title, target, signal,
+            glossaryBlock: glossaryInfo.glossary.promptBlock(text),
           })
         } catch (error) {
           // 子代理失败不该让整本翻译中断，退回直接调用
-          log(`第 ${i} 章子代理失败（${error.message}），改用直接调用`)
+          log(`第 ${index} 章子代理失败（${error.message}），改用直接调用`)
           translated = await translateText(ai, text, { target, signal })
         }
-      } else {
-        translated = await translateText(ai, text, { target, signal })
+        writeFileSync(cachePath, `## ${entry.title}\n\n${translated}\n`, 'utf8')
+        chapterResults[index - 1] = { index, ok: true, cached: false, total: 1, translated: 1, fromCache: 0, failed: [] }
+      } catch (error) {
+        chapterResults[index - 1] = { index, ok: false, cached: false, total: 1, translated: 0, fromCache: 0, failed: [0], error: error.message }
+        log(`第 ${index} 章翻译失败：${error.message}`)
       }
-      writeFileSync(cachePath, `## ${entry.title}\n\n${translated}\n`, 'utf8')
-      records.push({ index: i, ok: true, chars: translated.length })
-    } catch (error) {
-      records.push({ index: i, ok: false, error: error.message })
-      log(`第 ${i} 章翻译失败：${error.message}`)
     }
+  } else {
+    const requestedConcurrency = Number(options.concurrency)
+    const concurrency = Number.isFinite(requestedConcurrency)
+      ? Math.max(1, Math.min(8, Math.trunc(requestedConcurrency)))
+      : 3
+    log(`开始翻译《${manifest.title}》第 ${from}–${to} 章 → ${target}；模型 ${routeInfo.provider}/${routeInfo.model}；`
+      + `术语表 ${glossaryInfo.glossary.size} 条；段落组批（并发 ${concurrency}）`
+      + `${fallbackRoute ? `；单段兜底模型 ${fallbackRoute.provider}/${fallbackRoute.model}` : ''}`)
+    const outcomes = await mapConcurrent(jobs, concurrency, async job => {
+      if (signal?.aborted) throw signal.reason ?? new Error('已取消')
+      const { index, entry } = job
+      const sourcePath = join(dir, entry.file)
+      if (!existsSync(sourcePath)) {
+        log(`第 ${index}/${to} 章源文件不存在：${entry.file}`)
+        return { index, ok: false, cached: false, total: 0, translated: 0, fromCache: 0, failed: [0], error: '章节源文件不存在' }
+      }
+      const text = stripChapterHeading(readFileSync(sourcePath, 'utf8'))
+      const startedAt = Date.now()
+      try {
+        const result = await translateChapterDirect(ai, {
+          index,
+          title: entry.title,
+          text,
+          outDir,
+          signature,
+          target,
+          style: DEFAULT_STYLE,
+          glossary: glossaryInfo.glossary,
+          provider: routeInfo.provider,
+          model: routeInfo.model,
+          fallback: fallbackRoute,
+          force,
+          signal,
+          log,
+        })
+        const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
+        if (result.ok) {
+          if (result.cached) log(`第 ${index}/${to} 章：段级缓存全命中，跳过（${result.total} 段）`)
+          else log(`第 ${index}/${to} 章完成：${result.total} 段（新译 ${result.translated}，复用 ${result.fromCache}，${seconds}s）`)
+        } else {
+          log(`第 ${index}/${to} 章部分失败：${result.failed.length}/${result.total} 段未译（${seconds}s），进度已保留，重跑可续`)
+        }
+        return { ...result, elapsedMs: Date.now() - startedAt }
+      } catch (error) {
+        if (signal?.aborted) throw error
+        log(`第 ${index}/${to} 章翻译中断：${error.message}`)
+        return { index, ok: false, cached: false, total: 0, translated: 0, fromCache: 0, failed: [0], error: error.message }
+      }
+    })
+    for (const outcome of outcomes) {
+      if (!outcome) continue
+      if (outcome.__error) {
+        const job = outcome.page
+        if (job) {
+          chapterResults[job.index - 1] = {
+            index: job.index, ok: false, cached: false, total: 0, translated: 0, fromCache: 0, failed: [0], error: String(outcome.__error),
+          }
+          log(`第 ${job.index} 章翻译中断：${outcome.__error}`)
+        }
+        continue
+      }
+      chapterResults[outcome.index - 1] = outcome
+    }
+    if (signal?.aborted) throw signal.reason ?? new Error('已取消')
   }
 
-  // 汇总成译本
-  const parts = []
-  for (let i = from; i <= to; i++) {
+  // 汇总译本：本次成功的章节 + 范围外仍有效的章节（避免只译几章就把整本产物截短）
+  const translatedChapters = []
+  for (let i = 1; i <= chapterCount; i++) {
+    const entry = manifest.chapters[i - 1]
+    if (!entry) continue
+    const result = chapterResults[i - 1]
+    const inRange = i >= from && i <= to
+    let included = false
+    if (inRange) {
+      // 本次范围内的失败章节不混入，即使旧缓存还在
+      included = result?.ok === true
+    } else if (useSubagent) {
+      included = existsSync(join(outDir, `${String(i).padStart(4, '0')}.md`))
+    } else {
+      included = chapterReadyForBook(dir, outDir, i, entry, signature)
+    }
+    if (!included) continue
     const path = join(outDir, `${String(i).padStart(4, '0')}.md`)
     if (!existsSync(path)) continue
-    parts.push(readFileSync(path, 'utf8'))
-  }
-  if (parts.length > 0) {
-    const translatedChapters = parts.map(part => {
-      const match = /^## (.+)\n\n([\s\S]*)$/.exec(part.trim())
-      return match ? { title: match[1], text: match[2] } : { title: '译文', text: part.trim() }
+    const raw = readFileSync(path, 'utf8')
+    const match = /^## (.+)\n\n([\s\S]*)$/.exec(raw.trim())
+    translatedChapters.push({
+      index: i,
+      entry,
+      title: match ? match[1] : entry.title,
+      text: match ? match[2] : raw.trim(),
     })
-    const targetLang = /^(简体中文|繁体中文|中文)$/.test(target) ? 'zh' : target
-    writeFileSync(join(dir, `book.${targetLang}.md`),
-      `# ${manifest.title}（${target}译本）\n\n${parts.join('\n\n')}`, 'utf8')
+  }
+
+  const targetLang = /^(简体中文|繁体中文|中文)$/.test(target) ? 'zh' : target
+  let markdownPath = null
+  let epubPath = null
+  let bilingualPath = null
+  if (translatedChapters.length > 0) {
+    markdownPath = join(dir, `book.${targetLang}.md`)
+    writeFileSync(
+      markdownPath,
+      `# ${manifest.title}（${target}译本）\n\n${translatedChapters.map(chapter => `## ${chapter.title}\n\n${chapter.text}\n`).join('\n\n')}`,
+      'utf8',
+    )
     // 译本沿用原书封面，否则推送到微信读书 / 打开阅读器时是一张白板
     const cover = await loadEpubCover(dir)
-    writeEpub(join(dir, `book.${targetLang}.epub`), {
+    const bookMeta = {
       title: `${manifest.title}（${target}译本）`,
       creator: manifest.creator,
       language: /中文/.test(target) ? 'zh' : 'en',
       id: randomUUID(),
-    }, translatedChapters, { cover })
+    }
+    epubPath = join(dir, `book.${targetLang}.epub`)
+    writeEpub(epubPath, bookMeta, translatedChapters.map(chapter => ({ title: chapter.title, text: chapter.text })), { cover })
+    if (bilingual) {
+      // 双语版：原文段落与译文段落逐段交替（bilingual_book_maker 的招牌产物）
+      bilingualPath = join(dir, `book.${targetLang}.bilingual.epub`)
+      const paired = translatedChapters.map(chapter => {
+        const sourcePath = join(dir, chapter.entry.file)
+        const sourceText = existsSync(sourcePath) ? stripChapterHeading(readFileSync(sourcePath, 'utf8')) : ''
+        return { title: chapter.title, text: chapter.text, sourceText }
+      })
+      writeEpub(bilingualPath, bookMeta, paired, { cover, bilingual: true })
+    }
     if (cover) log('译本已嵌入封面')
-    library.writeMeta(dir, { translated: target, translatedChapters: parts.length })
+    library.writeMeta(dir, { translated: target, translatedChapters: translatedChapters.length })
   }
+
+  // 翻译记录：模型、提示词版本、术语表指纹与各章结果（便于排查与续跑）
+  writeJsonAtomic(join(dataDir, 'translation.json'), {
+    target,
+    mode: useSubagent ? 'subagent' : 'direct',
+    provider: routeInfo.provider,
+    model: routeInfo.model,
+    promptVersion: TRANSLATION_PROMPT_VERSION,
+    signature,
+    glossary: {
+      pinned: glossaryInfo.pinnedCount, auto: glossaryInfo.autoCount, total: glossaryInfo.glossary.size, hash: glossaryInfo.glossary.hash,
+    },
+    range: [from, to],
+    bookChapters: translatedChapters.length,
+    chapters: chapterResults.filter(Boolean).map(result => ({
+      index: result.index,
+      ok: result.ok === true,
+      cached: result.cached === true,
+      total: result.total ?? 0,
+      translated: result.translated ?? 0,
+      fromCache: result.fromCache ?? 0,
+      failed: Array.isArray(result.failed) ? result.failed.length : 0,
+      ...(result.error ? { error: result.error } : {}),
+    })),
+    updatedAt: new Date().toISOString(),
+  })
+
+  const done = chapterResults.filter(result => result?.ok)
+  const failed = chapterResults
+    .filter(result => result && !result.ok)
+    .map(result => ({ chapter: result.index, error: result.error ?? `未译段 ${result.failed?.length ?? 0}` }))
 
   return {
     title: manifest.title,
     target,
     range: [from, to],
-    translated: records.filter(r => r.ok).length,
-    cached: records.filter(r => r.cached).length,
-    failed: records.filter(r => r.ok === false),
-    markdown: join(dir, `book.${/^(简体中文|繁体中文|中文)$/.test(target) ? 'zh' : target}.md`),
+    bookChapters: translatedChapters.length,
+    translated: done.filter(result => !result.cached).length,
+    cached: done.filter(result => result.cached).length,
+    failed,
+    chapters: { ok: done.length, total: jobs.length, book: translatedChapters.length },
+    glossary: { pinned: glossaryInfo.pinnedCount, auto: glossaryInfo.autoCount, used: glossaryInfo.glossary.size },
+    model: routeInfo.provider ? `${routeInfo.provider}/${routeInfo.model}` : '',
+    markdown: markdownPath,
+    epub: epubPath,
+    bilingual: bilingualPath,
   }
 }

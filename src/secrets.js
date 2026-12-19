@@ -301,6 +301,14 @@ export function eachSecret(data, visit) {
   if (data.weread && typeof data.weread === 'object') {
     visit(data.weread, 'refreshToken', 'weread:legacy:refreshToken')
   }
+  if (Array.isArray(data.readestAccounts)) {
+    for (const account of data.readestAccounts) {
+      if (!account || typeof account !== 'object') continue
+      const id = account.id || account.email || ''
+      visit(account, 'accessToken', `readest:${id}:accessToken`)
+      visit(account, 'refreshToken', `readest:${id}:refreshToken`)
+    }
+  }
 }
 
 /**
