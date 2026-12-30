@@ -860,7 +860,11 @@ export function registerSettingsApi(ctx, deps) {
         }
         try {
           const auth = await mintAccessToken(account, { signal: AbortSignal.timeout(20_000) })
-          settings.updateWereadAccount(id, {})
+          // 服务端可能轮换 refreshToken / vid，验证时顺手写回，避免下次推送用到作废的凭据
+          const rotated = {}
+          if (auth.vid && auth.vid !== account.vid) rotated.vid = auth.vid
+          if (auth.refreshToken && auth.refreshToken !== account.refreshToken) rotated.refreshToken = auth.refreshToken
+          settings.updateWereadAccount(id, rotated)
           sendJson(res, 200, {
             ok: true,
             message: `凭据有效${auth.vid ? `（vid ${auth.vid}）` : ''}`,
@@ -1214,11 +1218,21 @@ export function registerSettingsApi(ctx, deps) {
         }
         const uploadName = pushUploadName(chosen, meta.title || dirName)
         task.push(`准备推送 ${chosen.label}：${uploadName}${account ? `（账号 ${account.label}）` : ''}`)
+        const accountKey = account?.id ?? settings.wereadActiveId
         pushToWeread({
           bytes,
           filename: uploadName,
           credentials,
           signal: AbortSignal.timeout(10 * 60_000),
+          // 换 token 时服务端可能轮换 refreshToken / vid，回写当前账号，避免用旧凭据继续失败
+          onRefreshed: updated => {
+            if (!accountKey) return
+            try {
+              settings.updateWereadAccount(accountKey, { vid: updated.vid, refreshToken: updated.refreshToken })
+            } catch (error) {
+              log(`微信读书凭据轮换后写回失败：${error.message}`)
+            }
+          },
         })
           .then(result => finishTask(task.id, { status: 'done', result }))
           .catch(error => finishTask(task.id, { status: 'failed', message: error.message }))

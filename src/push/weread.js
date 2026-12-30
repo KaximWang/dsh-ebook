@@ -9,7 +9,7 @@
 import { createHash, createHmac, randomInt } from 'node:crypto'
 import { httpFetch } from '../http.js'
 
-const BASE = 'https://i.weread.qq.com'
+const BASE = process.env.DSH_EBOOK_WEREAD_API_BASE || 'https://i.weread.qq.com'
 const EINK_UA = 'WeRead/2.1.2 WRBrand/Onyx wr_eink Dalvik/2.1.0 (Linux; U; Android 11; BOOX Build/onyx)'
 
 /**
@@ -32,10 +32,11 @@ function versionHeaders() {
  * @param {object} credentials 凭据。
  * @param {object} [options] 选项。
  * @param {AbortSignal} [options.signal] 取消信号。
- * @returns {Promise<{vid:string, accessToken:string}>}
+ * @param {(next:{vid:string, accessToken:string, refreshToken:string})=>void} [options.onRefreshed] 服务端轮换了 vid / refreshToken 时回调。
+ * @returns {Promise<{vid:string, accessToken:string, refreshToken:string}>}
  */
 export async function mintAccessToken(credentials, options = {}) {
-  const { signal } = options
+  const { signal, onRefreshed } = options
   const timestamp = Date.now()
   const random = randomInt(1, 1001)
   const body = {
@@ -60,10 +61,20 @@ export async function mintAccessToken(credentials, options = {}) {
   const data = await response.json().catch(() => ({}))
   const accessToken = data?.accessToken ?? data?.access_token
   const vid = String(data?.vid ?? credentials.vid ?? '')
+  // 服务端可能轮换 refreshToken：拿到新的就替换，并回调给调用方持久化
+  const rotated = [data?.refreshToken, data?.refresh_token]
+    .find(value => typeof value === 'string' && value.trim())
+  const refreshToken = rotated ? rotated.trim() : (credentials.refreshToken ?? '')
   if (!accessToken) {
-    throw new Error(`微信读书换取 token 失败：${data?.errMsg ?? data?.errcode ?? response.status}`)
+    throw new Error(`微信读书换取 token 失败：${data?.errMsg ?? data?.errmsg ?? data?.errCode ?? data?.errcode ?? response.status}`)
   }
-  return { vid, accessToken }
+  const next = { vid, accessToken, refreshToken }
+  const vidChanged = Boolean(vid) && vid !== (credentials.vid ?? '')
+  const tokenChanged = Boolean(rotated) && refreshToken !== (credentials.refreshToken ?? '')
+  if (typeof onRefreshed === 'function' && (vidChanged || tokenChanged)) {
+    try { onRefreshed(next) } catch { /* 持久化失败不影响本次推送 */ }
+  }
+  return next
 }
 
 /**
@@ -95,8 +106,11 @@ async function call(method, path, options) {
     throw new Error(`微信读书返回非 JSON（HTTP ${response.status}）：${text.slice(0, 200)}`)
   }
   const code = data?.errcode ?? data?.errCode
-  if (response.status === 401 || code === -2012) throw new Error('微信读书登录已失效：请更新 vid / refreshToken / deviceId')
+  if (response.status === 401 || code === -2012 || code === -2013) throw new Error('微信读书登录已失效：请重新扫码登录或更新 vid / refreshToken / deviceId')
   if (code === -2041) throw new Error('微信读书要求人工验证（-2041）：请在官方客户端完成验证后重试')
+  if (code === -2003) {
+    throw new Error('微信读书拒绝导入本地书籍（-2003 当前设备暂不支持导入本地书籍）：服务端已限制旧版墨水屏设备身份；可改用 Readest 推送，或打开官方网页版 https://weread.qq.com/web/upload 手动上传文件')
+  }
   if (!response.ok || (code !== undefined && code !== 0)) {
     throw new Error(`微信读书接口 ${path} 失败：${code ?? response.status} ${data?.errMsg ?? data?.errmsg ?? ''}`.trim())
   }
@@ -179,12 +193,22 @@ async function cosUpload(params) {
  * @returns {Promise<{bookId:string, deepLink:string, vid:string}>}
  */
 export async function pushToWeread(params) {
-  const { bytes, filename, credentials, signal } = params
+  const { bytes, filename, signal, onRefreshed } = params
+  let credentials = { ...params.credentials }
   if (!credentials?.refreshToken || !credentials?.deviceId) {
     throw new Error('缺少微信读书凭据：需要 refreshToken 与 deviceId（配置 weread.*）')
   }
+  const mint = async () => {
+    const next = await mintAccessToken(credentials, { signal, onRefreshed })
+    credentials = {
+      ...credentials,
+      vid: next.vid || credentials.vid,
+      refreshToken: next.refreshToken || credentials.refreshToken,
+    }
+    return next
+  }
   let auth = { vid: credentials.vid, accessToken: credentials.accessToken }
-  if (!auth.accessToken) auth = await mintAccessToken(credentials, { signal })
+  if (!auth.accessToken) auth = await mint()
 
   const baseName = filename.replace(/\.[^./\\]+$/, '')
   const query = `name=${encodeURIComponent(baseName)}&from=`
@@ -193,7 +217,7 @@ export async function pushToWeread(params) {
     credentialResponse = await call('GET', '/cos/getcredential', { auth, query, signal })
   } catch (error) {
     if (/登录已失效/.test(error.message)) {
-      auth = await mintAccessToken(credentials, { signal })
+      auth = await mint()
       credentialResponse = await call('GET', '/cos/getcredential', { auth, query, signal })
     } else throw error
   }

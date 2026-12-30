@@ -182,6 +182,8 @@ window.__ModuleLoader__.load({
       const [detail, setDetail] = React.useState(null)
       const [confirmDelete, setConfirmDelete] = React.useState(false)
       const [tasks, setTasks] = React.useState([])
+      const [dismissedTasks, setDismissedTasks] = React.useState(() => new Set())
+      const [, setFailureTick] = React.useState(0)
       const [logFor, setLogFor] = React.useState('')
       const [coverCandidates, setCoverCandidates] = React.useState([])
       const [coverVersion, setCoverVersion] = React.useState(0)
@@ -242,6 +244,17 @@ window.__ModuleLoader__.load({
         }, 3000)
         return () => clearInterval(timer)
       }, [tasks, loadTasks, load, selected])
+
+      // 失败提醒只展示最近 10 分钟：有可见失败时定时重绘让过期提示自己消失（也可点 × 手动关闭），
+      // 全部隐藏或过期后停掉定时器
+      const hasVisibleFailure = tasks.some(task => task.status === 'failed'
+        && !dismissedTasks.has(task.id)
+        && (task.finishedAt == null || Date.now() - task.finishedAt < 10 * 60_000))
+      React.useEffect(() => {
+        if (!hasVisibleFailure) return
+        const timer = setInterval(() => setFailureTick(value => value + 1), 30_000)
+        return () => clearInterval(timer)
+      }, [hasVisibleFailure])
 
       // 详情请求序号：快速点两本书时，先发的慢响应不能覆盖后点的书
       const detailSeq = React.useRef(0)
@@ -376,6 +389,12 @@ window.__ModuleLoader__.load({
 
       const current = detail ?? selected
       const description = current?.descriptionZh || current?.description || ''
+      const recentFailedTasks = tasks
+        .filter(task => task.status === 'failed'
+          && !dismissedTasks.has(task.id)
+          && (task.finishedAt == null || Date.now() - task.finishedAt < 10 * 60_000))
+        .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+        .slice(0, 2)
 
       return h('div', {
         style: {
@@ -476,14 +495,27 @@ window.__ModuleLoader__.load({
             )
           }),
 
-          // 最近结束的任务（失败的要让人看见）
-          tasks.filter(t => t.status === 'failed').slice(0, 2).map(task => h('div', {
+          // 最近结束的任务（失败的要让人看见，但过一会儿会消失，也可手动关掉）
+          recentFailedTasks.map(task => h('div', {
             key: `f-${task.id}`,
             style: {
               margin: '12px 18px 0', padding: '8px 12px', fontSize: 12,
               color: C.err, border: `1px solid ${C.err}`, borderRadius: 6,
+              display: 'flex', alignItems: 'flex-start', gap: 8,
             },
-          }, `${taskLabel(task.kind)}失败（${task.dir}）：${task.message || '未知原因'}`)),
+          },
+            h('span', { style: { flex: 1, minWidth: 0, wordBreak: 'break-word' } },
+              `${taskLabel(task.kind)}失败（${task.dir}）：${task.message || '未知原因'}`),
+            h('button', {
+              type: 'button',
+              title: '关闭这条提示',
+              style: { ...button(), padding: '0 6px', fontSize: 12, flex: 'none' },
+              onClick: () => setDismissedTasks(previous => {
+                const next = new Set(previous)
+                next.add(task.id)
+                return next
+              }),
+            }, '×'))),
 
           // 主体
           h('div', { style: { flex: 1, overflowY: 'auto', padding: 18 } },
